@@ -180,6 +180,9 @@ export interface ChatMessage {
 }
 
 export interface ApiHealthStatus {
+  ok?: boolean;
+  hasGeminiKey?: boolean;
+  hasYoutubeKey?: boolean;
   geminiConfigured: boolean;
   youtubeConfigured: boolean;
   modelName: string;

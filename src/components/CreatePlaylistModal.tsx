@@ -55,8 +55,8 @@ export function CreatePlaylistModal({
   const handleFileSelected = async (file: File | null) => {
     if (!file) return;
     setErrorMsg('');
-    if (file.size > 10 * 1024 * 1024) {
-      setErrorMsg('File exceeds 10 MB limit. Please upload a smaller PDF, DOCX, or image.');
+    if (file.size > 4 * 1024 * 1024) {
+      setErrorMsg('File exceeds 4 MB limit for uploads. Please upload a smaller PDF, DOCX, or image.');
       return;
     }
 
@@ -363,7 +363,7 @@ export function CreatePlaylistModal({
                         Drag and drop your syllabus here
                       </p>
                       <p className="text-xs text-[#475569] mb-4">
-                        Supports PDF, DOCX, JPG, or PNG up to 10 MB.
+                        Supports PDF, DOCX, JPG, or PNG up to 4 MB.
                       </p>
                       <button
                         type="button"

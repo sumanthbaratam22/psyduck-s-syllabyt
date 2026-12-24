@@ -1,12 +1,12 @@
 {
-  "projectId": "compelling-plasma-cxjsq",
-  "appId": "1:716071701968:web:b8ef691b22581b05c87dd5",
-  "apiKey": "AIzaSyDtA3EV2umf3wJtqJgrjkI9AUqNkqpOx_4",
-  "authDomain": "compelling-plasma-cxjsq.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-29f480b9-f020-400b-a600-dd1e8c5f998b",
-  "storageBucket": "compelling-plasma-cxjsq.firebasestorage.app",
-  "messagingSenderId": "716071701968",
+  "firestoreDatabaseId": "(default)",
   "measurementId": "",
   "oAuthClientId": "716071701968-c3eam2ome08dbrfof6e84k6nvv7b7gi4.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
+  "apiKey": "AIzaSyBpXhicI6cnVfweY8KP9ehMguOhV-2JTcQ",
+  "authDomain": "psyduck-syllabyt.firebaseapp.com",
+  "projectId": "psyduck-syllabyt",
+  "storageBucket": "psyduck-syllabyt.firebasestorage.app",
+  "messagingSenderId": "463142262340",
+  "appId": "1:463142262340:web:6144cfb44352d24a360e11"
 }

@@ -1,0 +1,192 @@
+export type StudyMode = 'long-form' | 'exam';
+
+export type ExamTier = 'short' | 'under5' | 'long-fallback';
+
+export type RevisionTab = 'flashcards' | 'summary' | 'mindmap' | 'chat';
+
+export const MAX_TEXT_LEN = 200;
+export const MAX_SUBJECT_LEN = 160;
+export const MAX_UNIT_TITLE_LEN = 180;
+export const MAX_TOPIC_LEN = 240;
+export const MAX_LANGUAGES = 6;
+export const MAX_UNITS = 15;
+export const MAX_TOPICS_PER_UNIT = 30;
+export const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+export const AVAILABLE_BRANCHES = [
+  'CSE',
+  'IT',
+  'ECE',
+  'EEE',
+  'Mechanical',
+  'Civil',
+  'Data Science',
+  'AI & ML',
+  'Biotechnology',
+  'Custom',
+] as const;
+
+export const AVAILABLE_YEARS = ['1st Year', '2nd Year', '3rd Year', '4th Year', 'PG / Masters'] as const;
+
+export const AVAILABLE_SEMESTERS = ['Semester 1', 'Semester 2'] as const;
+
+export const AVAILABLE_LANGUAGES = [
+  'English',
+  'Hindi',
+  'Telugu',
+  'Tamil',
+  'Kannada',
+  'Malayalam',
+  'Marathi',
+  'Bengali',
+] as const;
+
+export interface UserProfile {
+  uid: string;
+  displayName: string;
+  email: string;
+  branch: string;
+  customBranch?: string;
+  year: string;
+  semester: string;
+  languages: string[];
+  onboardingComplete: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface SyllabusUnitInput {
+  unitNumber: number;
+  unitTitle: string;
+  topics: string[];
+}
+
+export interface SyllabusStructure {
+  subjectTitle: string;
+  units: SyllabusUnitInput[];
+}
+
+export interface VideoCandidate {
+  videoId: string;
+  title: string;
+  channelTitle: string;
+  thumbnailUrl: string;
+  durationSeconds: number;
+  durationFormatted: string;
+  viewCount: number;
+  descriptionSnippet: string;
+  isVerifiedShort?: boolean;
+  publishedAt?: string;
+}
+
+export interface CheatCard {
+  keyFormula: string;
+  intuitionPoints: string[];
+}
+
+export interface TopicCacheEntry {
+  cacheKey: string;
+  normalizedTopic: string;
+  language: string;
+  displayTopic: string;
+  isDerivationHeavy: boolean;
+  shortVideo: VideoCandidate | null;
+  under5MinVideo: VideoCandidate | null;
+  longFormVideo: VideoCandidate | null;
+  backupVideos: VideoCandidate[];
+  cheatCard: CheatCard;
+  source: 'youtube' | 'cache' | 'curated-fallback';
+  updatedAtMs: number;
+}
+
+export interface PlaylistTopicItem {
+  topicId: string;
+  unitNumber: number;
+  unitTitle: string;
+  title: string;
+  cacheKey: string;
+  language: string;
+  isDerivationHeavy: boolean;
+  shortVideo: VideoCandidate | null;
+  under5MinVideo: VideoCandidate | null;
+  longFormVideo: VideoCandidate | null;
+  backupVideos: VideoCandidate[];
+  cheatCard: CheatCard;
+  completed: boolean;
+}
+
+export interface PlaylistRecord {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  subjectTitle: string;
+  syllabusHash: string;
+  language: string;
+  defaultMode: StudyMode;
+  totalTopics: number;
+  completedCount: number;
+  completedTopicIds: string[];
+  units: SyllabusUnitInput[];
+  topics: PlaylistTopicItem[];
+  isPublicShare: boolean;
+  clonedFromPlaylistId?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface VideoVoteAggregate {
+  videoId: string;
+  likes: number;
+  dislikes: number;
+  userVote: 'like' | 'dislike' | null;
+}
+
+export interface FlashcardItem {
+  id: string;
+  front: string;
+  back: string;
+  status?: 'unseen' | 'got-it' | 'review-again';
+}
+
+export interface MindMapNode {
+  id: string;
+  label: string;
+  note?: string;
+  children?: MindMapNode[];
+}
+
+export interface SummaryContent {
+  headline: string;
+  bulletPoints: string[];
+  keyDefinitions: Array<{ term: string; definition: string }>;
+  formulas: Array<{ label: string; expression: string }>;
+}
+
+export interface RevisionCacheRecord {
+  cacheKey: string;
+  videoId: string;
+  topicTitle: string;
+  flashcards?: FlashcardItem[];
+  summary?: SummaryContent;
+  mindMap?: MindMapNode;
+  updatedAtMs: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestampMs: number;
+}
+
+export interface ApiHealthStatus {
+  geminiConfigured: boolean;
+  youtubeConfigured: boolean;
+  modelName: string;
+}
+
+export interface ToastMessage {
+  id: string;
+  type: 'success' | 'error' | 'info' | 'warning';
+  text: string;
+}

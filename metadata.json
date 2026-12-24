@@ -1,0 +1,6 @@
+{
+  "name": "SyllabiStream",
+  "description": "Convert any college syllabus into curated, progress-tracked YouTube playlists and AI exam revision tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,297 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'email', 'branch', 'year', 'semester', 'languages', 'onboardingComplete', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'branch', 'customBranch', 'year', 'semester', 'languages', 'onboardingComplete', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid.size() <= 128 && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 200
+        && data.branch is string && data.branch.size() >= 1 && data.branch.size() <= 80
+        && (!('customBranch' in data) || (data.customBranch is string && data.customBranch.size() <= 100))
+        && data.year is string && data.year.size() >= 1 && data.year.size() <= 40
+        && data.semester is string && data.semester.size() >= 1 && data.semester.size() <= 40
+        && data.languages is list && data.languages.size() >= 1 && data.languages.size() <= 6 && data.languages[0] is string
+        && data.onboardingComplete is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTopicCache(data) {
+      return data.keys().hasAll([
+          'cacheKey', 'normalizedTopic', 'language', 'displayTopic', 'isDerivationHeavy', 'backupVideos', 'cheatCard', 'source', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'cacheKey', 'normalizedTopic', 'language', 'displayTopic', 'isDerivationHeavy', 'shortVideo', 'under5MinVideo', 'longFormVideo', 'backupVideos', 'cheatCard', 'source', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.cacheKey is string && isValidId(data.cacheKey)
+        && data.normalizedTopic is string && data.normalizedTopic.size() <= 120
+        && data.language is string && data.language.size() <= 60
+        && data.displayTopic is string && data.displayTopic.size() <= 240
+        && data.isDerivationHeavy is bool
+        && data.backupVideos is list && data.backupVideos.size() <= 5
+        && data.cheatCard is map
+        && data.source in ['youtube', 'cache', 'curated-fallback']
+        && data.createdBy is string && data.createdBy.size() <= 128 && data.createdBy == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyllabusCache(data) {
+      return data.keys().hasAll([
+          'syllabusHash', 'subjectTitle', 'language', 'units', 'topicCacheKeys', 'createdBy', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'syllabusHash', 'subjectTitle', 'language', 'units', 'topicCacheKeys', 'createdBy', 'createdAt'
+        ])
+        && data.syllabusHash is string && isValidId(data.syllabusHash)
+        && data.subjectTitle is string && data.subjectTitle.size() <= 160
+        && data.language is string && data.language.size() <= 60
+        && data.units is list && data.units.size() <= 15
+        && data.topicCacheKeys is list && data.topicCacheKeys.size() <= 150
+        && data.createdBy is string && data.createdBy.size() <= 128 && data.createdBy == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPlaylist(data) {
+      return data.keys().hasAll([
+          'ownerId', 'ownerName', 'subjectTitle', 'syllabusHash', 'language', 'defaultMode', 'totalTopics', 'completedCount', 'completedTopicIds', 'units', 'topics', 'isPublicShare', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'ownerName', 'subjectTitle', 'syllabusHash', 'language', 'defaultMode', 'totalTopics', 'completedCount', 'completedTopicIds', 'units', 'topics', 'isPublicShare', 'clonedFromPlaylistId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128 && data.ownerId == request.auth.uid
+        && data.ownerName is string && data.ownerName.size() <= 120
+        && data.subjectTitle is string && data.subjectTitle.size() >= 1 && data.subjectTitle.size() <= 160
+        && data.syllabusHash is string && data.syllabusHash.size() <= 128
+        && data.language is string && data.language.size() <= 60
+        && data.defaultMode in ['long-form', 'exam']
+        && data.totalTopics is int && data.totalTopics >= 0 && data.totalTopics <= 200
+        && data.completedCount is int && data.completedCount >= 0 && data.completedCount <= 200
+        && data.completedTopicIds is list && data.completedTopicIds.size() <= 200
+        && data.units is list && data.units.size() <= 15
+        && data.topics is list && data.topics.size() <= 200
+        && data.isPublicShare is bool
+        && (!('clonedFromPlaylistId' in data) || (data.clonedFromPlaylistId is string && data.clonedFromPlaylistId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedPlaylist(data) {
+      return data.keys().hasAll([
+          'ownerId', 'ownerName', 'subjectTitle', 'syllabusHash', 'language', 'defaultMode', 'totalTopics', 'units', 'topics', 'cloneCount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'ownerName', 'subjectTitle', 'syllabusHash', 'language', 'defaultMode', 'totalTopics', 'units', 'topics', 'cloneCount', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.ownerName is string && data.ownerName.size() <= 120
+        && data.subjectTitle is string && data.subjectTitle.size() >= 1 && data.subjectTitle.size() <= 160
+        && data.syllabusHash is string && data.syllabusHash.size() <= 128
+        && data.language is string && data.language.size() <= 60
+        && data.defaultMode in ['long-form', 'exam']
+        && data.totalTopics is int && data.totalTopics >= 0 && data.totalTopics <= 200
+        && data.units is list && data.units.size() <= 15
+        && data.topics is list && data.topics.size() <= 200
+        && data.cloneCount is int && data.cloneCount >= 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidVideoStats(data) {
+      return data.keys().hasAll(['videoId', 'likes', 'dislikes', 'updatedAt'])
+        && data.keys().hasOnly(['videoId', 'likes', 'dislikes', 'updatedAt'])
+        && data.videoId is string && isValidId(data.videoId)
+        && data.likes is int && data.likes >= 0
+        && data.dislikes is int && data.dislikes >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVideoVote(data) {
+      return data.keys().hasAll(['userId', 'videoId', 'vote', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'videoId', 'vote', 'updatedAt'])
+        && data.userId is string && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.videoId is string && isValidId(data.videoId)
+        && data.vote in ['like', 'dislike']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRevisionCache(data) {
+      return data.keys().hasAll(['cacheKey', 'videoId', 'topicTitle', 'createdBy', 'updatedAt'])
+        && data.keys().hasOnly(['cacheKey', 'videoId', 'topicTitle', 'flashcards', 'summary', 'mindMap', 'createdBy', 'updatedAt'])
+        && data.cacheKey is string && isValidId(data.cacheKey)
+        && data.videoId is string && data.videoId.size() <= 40
+        && data.topicTitle is string && data.topicTitle.size() <= 240
+        && (!('flashcards' in data) || (data.flashcards is list && data.flashcards.size() <= 15))
+        && (!('summary' in data) || (data.summary is map))
+        && (!('mindMap' in data) || (data.mindMap is map))
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. Private User Profiles (contains email PII)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'branch', 'customBranch', 'year', 'semester', 'languages', 'onboardingComplete', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 2. Global Topic Video Cache (exact cacheKey get only; prevents scraping)
+    match /topicCache/{cacheKey} {
+      allow get: if isSignedIn() && isValidId(cacheKey);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(cacheKey)
+        && isValidTopicCache(incoming())
+        && incoming().cacheKey == cacheKey
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // 3. Global Syllabus Hash Cache (exact syllabusHash get only)
+    match /syllabusCache/{syllabusHash} {
+      allow get: if isSignedIn() && isValidId(syllabusHash);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(syllabusHash)
+        && isValidSyllabusCache(incoming())
+        && incoming().syllabusHash == syllabusHash
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // 4. User-Owned Playlists
+    match /playlists/{playlistId} {
+      allow get: if isSignedIn() && isValidId(playlistId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(playlistId)
+        && isValidPlaylist(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(playlistId)
+        && isValidPlaylist(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'subjectTitle', 'defaultMode', 'completedCount', 'completedTopicIds', 'isPublicShare', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(playlistId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 5. Public Shareable Playlist Snapshots (no PII; exact ID get only)
+    match /sharedPlaylists/{playlistId} {
+      allow get: if isValidId(playlistId);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(playlistId)
+        && isValidSharedPlaylist(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().cloneCount == 0
+        && incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isValidId(playlistId)
+        && isValidSharedPlaylist(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && (
+          (existing().ownerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['subjectTitle', 'defaultMode']))
+          || (incoming().cloneCount == existing().cloneCount + 1 && incoming().diff(existing()).affectedKeys().hasOnly(['cloneCount']))
+        );
+      allow delete: if isSignedIn() && isValidId(playlistId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 6. Community Video Stats & Per-User Votes (1 vote per user per video)
+    match /videoStats/{videoId} {
+      allow get: if isValidId(videoId);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(videoId)
+        && isValidVideoStats(incoming())
+        && incoming().videoId == videoId
+        && incoming().likes <= 1
+        && incoming().dislikes <= 1
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(videoId)
+        && isValidVideoStats(incoming())
+        && incoming().videoId == existing().videoId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'dislikes', 'updatedAt']);
+      allow delete: if false;
+
+      match /votes/{userId} {
+        allow get: if isValidId(videoId) && isValidId(userId) && isOwner(userId);
+        allow list: if false;
+        allow create: if isValidId(videoId) && isValidId(userId) && isOwner(userId)
+          && isValidVideoVote(incoming())
+          && incoming().videoId == videoId
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/videoStats/$(videoId));
+        allow update: if isValidId(videoId) && isValidId(userId) && isOwner(userId)
+          && isValidVideoVote(incoming())
+          && incoming().videoId == existing().videoId
+          && incoming().userId == existing().userId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['vote', 'updatedAt'])
+          && existsAfter(/databases/$(database)/documents/videoStats/$(videoId));
+        allow delete: if isValidId(videoId) && isValidId(userId) && isOwner(userId);
+      }
+    }
+
+    // 7. Cached AI Revision Suite (exact cacheKey get only)
+    match /revisionCache/{cacheKey} {
+      allow get: if isSignedIn() && isValidId(cacheKey);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(cacheKey)
+        && isValidRevisionCache(incoming())
+        && incoming().cacheKey == cacheKey
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(cacheKey)
+        && isValidRevisionCache(incoming())
+        && incoming().cacheKey == existing().cacheKey
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['flashcards', 'summary', 'mindMap', 'updatedAt']);
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,172 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildSyllabusCacheKey,
+  buildTopicCacheKey,
+  calculateProgressStats,
+  formatDuration,
+  formatViewCount,
+  normalizeText,
+  parseIsoDuration,
+  parseManualTopicsInput,
+  resolveTopicPlayback,
+  sanitizeYoutubeVideoId,
+  selectBestRankedVideo,
+  shouldDemoteVideo,
+  validateProfileForm,
+} from './studyLogic';
+import type { PlaylistTopicItem, VideoCandidate } from '../types';
+
+const makeVideo = (id: string, durationSeconds: number, isVerifiedShort = false): VideoCandidate => ({
+  videoId: id,
+  title: `Video ${id}`,
+  channelTitle: 'Academic Channel',
+  thumbnailUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+  durationSeconds,
+  durationFormatted: formatDuration(durationSeconds),
+  viewCount: 15000,
+  descriptionSnippet: 'Clear explanation',
+  isVerifiedShort,
+});
+
+const baseTopic: PlaylistTopicItem = {
+  topicId: 'u1-t0-abc123',
+  unitNumber: 1,
+  unitTitle: 'Operating Systems Basics',
+  title: 'Deadlock Detection & Banker Algorithm',
+  cacheKey: 'deadlock_english_1234',
+  language: 'English',
+  isDerivationHeavy: false,
+  shortVideo: makeVideo('shortVid01', 90, true),
+  under5MinVideo: makeVideo('quickVid02', 240, false),
+  longFormVideo: makeVideo('longVid03', 1420, false),
+  backupVideos: [makeVideo('backupVid4', 1200, false)],
+  cheatCard: {
+    keyFormula: 'Need[i] = Max[i] - Allocation[i]',
+    intuitionPoints: ['Check safe sequence', 'Release resources', 'Avoid circular wait'],
+  },
+  completed: false,
+};
+
+test('normalizeText and cache key builders are deterministic', () => {
+  assert.equal(normalizeText('  Deadlock & Semaphores (OS)! '), 'deadlock-semaphores-os');
+  const k1 = buildTopicCacheKey('Binary Search Trees', 'English');
+  const k2 = buildTopicCacheKey('binary  search   trees!!', 'english');
+  assert.equal(k1, k2);
+  const kHindi = buildTopicCacheKey('Binary Search Trees', 'Hindi');
+  assert.notEqual(k1, kHindi);
+
+  const s1 = buildSyllabusCacheKey(
+    { subjectTitle: 'DBMS', units: [{ unitNumber: 1, unitTitle: 'Intro', topics: ['ER Model', 'SQL'] }] },
+    'English'
+  );
+  const s2 = buildSyllabusCacheKey(
+    { subjectTitle: 'DBMS', units: [{ unitNumber: 1, unitTitle: 'Intro', topics: ['SQL', 'ER Model'] }] },
+    'English'
+  );
+  assert.equal(s1, s2);
+});
+
+test('parseIsoDuration and formatDuration handle hours, minutes, seconds', () => {
+  assert.equal(parseIsoDuration('PT58S'), 58);
+  assert.equal(parseIsoDuration('PT4M5S'), 245);
+  assert.equal(parseIsoDuration('PT1H12M3S'), 4323);
+  assert.equal(parseIsoDuration('invalid'), 0);
+  assert.equal(formatDuration(245), '4:05');
+  assert.equal(formatDuration(4323), '1:12:03');
+  assert.equal(formatViewCount(1250000), '1.3M views');
+  assert.equal(formatViewCount(4200), '4.2K views');
+});
+
+test('3-tier exam waterfall selects Tier 1 Short, Tier 2 Under-5, and Tier 3 Fallback properly', () => {
+  // Tier 1 Short
+  const tier1 = resolveTopicPlayback(baseTopic, 'exam');
+  assert.equal(tier1.activeTier, 'short');
+  assert.equal(tier1.video?.videoId, 'shortVid01');
+  assert.equal(tier1.fallbackToLongFormCard, false);
+
+  // Tier 2 Under 5 min when Short is absent
+  const noShortTopic = { ...baseTopic, shortVideo: null };
+  const tier2 = resolveTopicPlayback(noShortTopic, 'exam');
+  assert.equal(tier2.activeTier, 'under5');
+  assert.equal(tier2.video?.videoId, 'quickVid02');
+
+  // Tier 3 Fallback when both Short and Under-5 are missing
+  const longOnlyTopic = { ...baseTopic, shortVideo: null, under5MinVideo: null };
+  const tier3 = resolveTopicPlayback(longOnlyTopic, 'exam');
+  assert.equal(tier3.activeTier, 'long-fallback');
+  assert.equal(tier3.fallbackToLongFormCard, true);
+
+  // Tier 3 Fallback when Gemini flags derivation-heavy
+  const heavyTopic = { ...baseTopic, isDerivationHeavy: true };
+  const heavyResult = resolveTopicPlayback(heavyTopic, 'exam');
+  assert.equal(heavyResult.activeTier, 'long-fallback');
+  assert.equal(heavyResult.fallbackToLongFormCard, true);
+
+  // 1-click Switch to Long-Form overrides Tier 3 card
+  const forcedLong = resolveTopicPlayback(heavyTopic, 'exam', {}, true);
+  assert.equal(forcedLong.activeTier, 'long-form');
+  assert.equal(forcedLong.video?.videoId, 'longVid03');
+  assert.equal(forcedLong.fallbackToLongFormCard, false);
+});
+
+test('community voting demotes heavily disliked videos and promotes backup candidates', () => {
+  assert.equal(shouldDemoteVideo({ likes: 1, dislikes: 3 }), false); // fewer than 5 total votes
+  assert.equal(shouldDemoteVideo({ likes: 2, dislikes: 4 }), true); // 67% dislike ratio
+
+  const ranked = selectBestRankedVideo(baseTopic.longFormVideo, baseTopic.backupVideos, {
+    longVid03: { likes: 1, dislikes: 5 },
+    backupVid4: { likes: 6, dislikes: 1 },
+  });
+  assert.equal(ranked.video?.videoId, 'backupVid4');
+  assert.equal(ranked.promotedFromBackup, true);
+
+  // Exam mode skips demoted Tier 1 Short and uses Tier 2 Under-5
+  const examFallback = resolveTopicPlayback(baseTopic, 'exam', {
+    shortVid01: { likes: 1, dislikes: 6 },
+  });
+  assert.equal(examFallback.activeTier, 'under5');
+  assert.equal(examFallback.video?.videoId, 'quickVid02');
+});
+
+test('parseManualTopicsInput groups unit headers and plain topics cleanly', () => {
+  const parsed = parseManualTopicsInput(
+    'Operating Systems',
+    `Unit 1: Process Management
+- Process Scheduling Algorithms
+- CPU Scheduling Gantt Charts
+Unit 2: Memory
+• Paging and Segmentation`
+  );
+  assert.equal(parsed.subjectTitle, 'Operating Systems');
+  assert.equal(parsed.units.length, 2);
+  assert.equal(parsed.units[0].topics.length, 2);
+  assert.equal(parsed.units[1].unitTitle, 'Memory');
+  assert.equal(parsed.units[1].topics[0], 'Paging and Segmentation');
+});
+
+test('calculateProgressStats tracks completion percentage and Up Next accurately', () => {
+  const topics = [
+    { ...baseTopic, topicId: 't1', title: 'Topic 1' },
+    { ...baseTopic, topicId: 't2', title: 'Topic 2' },
+    { ...baseTopic, topicId: 't3', title: 'Topic 3' },
+  ];
+  const stats = calculateProgressStats(topics, ['t1']);
+  assert.equal(stats.total, 3);
+  assert.equal(stats.completed, 1);
+  assert.equal(stats.percent, 33);
+  assert.equal(stats.upNextTopic?.topicId, 't2');
+
+  const doneStats = calculateProgressStats(topics, ['t1', 't2', 't3']);
+  assert.equal(doneStats.percent, 100);
+  assert.equal(doneStats.upNextTopic, null);
+});
+
+test('sanitizeYoutubeVideoId and validateProfileForm block invalid inputs', () => {
+  assert.equal(sanitizeYoutubeVideoId('dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  assert.equal(sanitizeYoutubeVideoId('javascript:alert(1)'), '');
+  assert.ok(validateProfileForm({ branch: '', year: '2nd Year', semester: 'Semester 1', languages: ['English'] }));
+  assert.ok(validateProfileForm({ branch: 'Custom', customBranch: '', year: '2nd Year', semester: 'Semester 1', languages: ['English'] }));
+  assert.ok(validateProfileForm({ branch: 'CSE', year: '2nd Year', semester: 'Semester 1', languages: [] }));
+  assert.equal(validateProfileForm({ branch: 'CSE', year: '2nd Year', semester: 'Semester 1', languages: ['English', 'Telugu'] }), null);
+});

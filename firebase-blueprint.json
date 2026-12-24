@@ -1,0 +1,176 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Student profile and YouTube learning preferences stored privately per user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "branch": { "type": "string", "maxLength": 80 },
+        "customBranch": { "type": "string", "maxLength": 100 },
+        "year": { "type": "string", "maxLength": 40 },
+        "semester": { "type": "string", "maxLength": 40 },
+        "languages": { "type": "array" },
+        "onboardingComplete": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "branch", "year", "semester", "languages", "onboardingComplete", "createdAt", "updatedAt"]
+    },
+    "TopicCache": {
+      "title": "TopicCache",
+      "description": "Global cache of curated YouTube video tiers (Short, Under-5-Min, Long-Form, Backups) and 60s cheat card per normalized topic and language.",
+      "type": "object",
+      "properties": {
+        "cacheKey": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "normalizedTopic": { "type": "string", "maxLength": 120 },
+        "language": { "type": "string", "maxLength": 60 },
+        "displayTopic": { "type": "string", "maxLength": 240 },
+        "isDerivationHeavy": { "type": "boolean" },
+        "shortVideo": { "type": "object" },
+        "under5MinVideo": { "type": "object" },
+        "longFormVideo": { "type": "object" },
+        "backupVideos": { "type": "array" },
+        "cheatCard": { "type": "object" },
+        "source": { "type": "string", "enum": ["youtube", "cache", "curated-fallback"] },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["cacheKey", "normalizedTopic", "language", "displayTopic", "isDerivationHeavy", "backupVideos", "cheatCard", "source", "createdBy", "createdAt", "updatedAt"]
+    },
+    "SyllabusCache": {
+      "title": "SyllabusCache",
+      "description": "Global cache mapping a normalized syllabus hash and language to its cached topic keys and unit structure.",
+      "type": "object",
+      "properties": {
+        "syllabusHash": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "subjectTitle": { "type": "string", "maxLength": 160 },
+        "language": { "type": "string", "maxLength": 60 },
+        "units": { "type": "array" },
+        "topicCacheKeys": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syllabusHash", "subjectTitle", "language", "units", "topicCacheKeys", "createdBy", "createdAt"]
+    },
+    "Playlist": {
+      "title": "Playlist",
+      "description": "User-owned curated subject playlist with embedded progress tracking and optional public share flag.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "subjectTitle": { "type": "string", "maxLength": 160 },
+        "syllabusHash": { "type": "string", "maxLength": 128 },
+        "language": { "type": "string", "maxLength": 60 },
+        "defaultMode": { "type": "string", "enum": ["long-form", "exam"] },
+        "totalTopics": { "type": "integer" },
+        "completedCount": { "type": "integer" },
+        "completedTopicIds": { "type": "array" },
+        "units": { "type": "array" },
+        "topics": { "type": "array" },
+        "isPublicShare": { "type": "boolean" },
+        "clonedFromPlaylistId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "ownerName", "subjectTitle", "syllabusHash", "language", "defaultMode", "totalTopics", "completedCount", "completedTopicIds", "units", "topics", "isPublicShare", "createdAt", "updatedAt"]
+    },
+    "SharedPlaylist": {
+      "title": "SharedPlaylist",
+      "description": "Public read-only snapshot of a playlist for zero-API-call /share/{playlistId} preview and cloning.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "subjectTitle": { "type": "string", "maxLength": 160 },
+        "syllabusHash": { "type": "string", "maxLength": 128 },
+        "language": { "type": "string", "maxLength": 60 },
+        "defaultMode": { "type": "string", "enum": ["long-form", "exam"] },
+        "totalTopics": { "type": "integer" },
+        "units": { "type": "array" },
+        "topics": { "type": "array" },
+        "cloneCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "ownerName", "subjectTitle", "syllabusHash", "language", "defaultMode", "totalTopics", "units", "topics", "cloneCount", "createdAt"]
+    },
+    "VideoStats": {
+      "title": "VideoStats",
+      "description": "Aggregate community like/dislike counts per YouTube video ID.",
+      "type": "object",
+      "properties": {
+        "videoId": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "likes": { "type": "integer" },
+        "dislikes": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["videoId", "likes", "dislikes", "updatedAt"]
+    },
+    "VideoVote": {
+      "title": "VideoVote",
+      "description": "Individual user vote (1 vote per user per video) stored as a subcollection under videoStats.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "videoId": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "vote": { "type": "string", "enum": ["like", "dislike"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "videoId", "vote", "updatedAt"]
+    },
+    "RevisionCache": {
+      "title": "RevisionCache",
+      "description": "Cached AI flashcards, last-minute summary, and mind map per video/topic to save tokens.",
+      "type": "object",
+      "properties": {
+        "cacheKey": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "videoId": { "type": "string", "maxLength": 40 },
+        "topicTitle": { "type": "string", "maxLength": 240 },
+        "flashcards": { "type": "array" },
+        "summary": { "type": "object" },
+        "mindMap": { "type": "object" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["cacheKey", "videoId", "topicTitle", "createdBy", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private student profile containing branch, year, semester, email, and preferred learning languages."
+    },
+    "/topicCache/{cacheKey}": {
+      "schema": { "$ref": "#/entities/TopicCache" },
+      "description": "Global cache of curated YouTube video tiers keyed by normalizedTopic_language_hash."
+    },
+    "/syllabusCache/{syllabusHash}": {
+      "schema": { "$ref": "#/entities/SyllabusCache" },
+      "description": "Global cache of identical syllabus structures keyed by syllabusHash_language."
+    },
+    "/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/Playlist" },
+      "description": "User-owned subject playlists with topic progress tracking."
+    },
+    "/sharedPlaylists/{playlistId}": {
+      "schema": { "$ref": "#/entities/SharedPlaylist" },
+      "description": "Public shareable playlist snapshots for /share/{playlistId} preview and zero-API-call cloning."
+    },
+    "/videoStats/{videoId}": {
+      "schema": { "$ref": "#/entities/VideoStats" },
+      "description": "Aggregate community thumbs up and thumbs down counts per video."
+    },
+    "/videoStats/{videoId}/votes/{userId}": {
+      "schema": { "$ref": "#/entities/VideoVote" },
+      "description": "Per-user vote preventing duplicate voting (1 vote per user per video)."
+    },
+    "/revisionCache/{cacheKey}": {
+      "schema": { "$ref": "#/entities/RevisionCache" },
+      "description": "Cached AI revision aids (flashcards, summary, mind map) per topic/video."
+    }
+  }
+}

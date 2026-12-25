@@ -1,18 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildLanguageSearchQuery,
   buildMermaidFlowchartFromDiagram,
   buildMermaidMindMapFromDiagram,
+  buildSortedLangCodesKey,
   buildSyllabusCacheKey,
   buildTopicCacheKey,
   buildYoutubeEmbedUrl,
+  calculateModeTimelineSeconds,
   calculateProgressStats,
   extractChaptersFromDescription,
   formatDuration,
   formatSkippedDuration,
   formatTimestamp,
+  formatTotalStudyTime,
   formatViewCount,
+  getLanguageIsoCode,
+  getTopicTimelineMeta,
+  isIndianRegionalLanguage,
   normalizeFlowchartDiagram,
+  normalizeLanguageCode,
   normalizeMindMapDiagram,
   normalizeText,
   parseIsoDuration,
@@ -23,6 +31,7 @@ import {
   sanitizeYoutubeVideoId,
   selectBestRankedVideo,
   shouldDemoteVideo,
+  shouldHardRejectByAudioLanguage,
   validateProfileForm,
 } from './studyLogic';
 import type { PlaylistTopicItem, VideoCandidate } from '../types';
@@ -261,3 +270,133 @@ test('Mermaid diagram normalizers and escapers neutralize breaking syntax charac
   assert.ok(!fcSyntax.includes('<='));
   assert.ok(fcSyntax.includes('-->|"Yes base"| n_3'));
 });
+
+test('getTopicTimelineMeta and mode totals switch accurately between Self-Study and One-Day Batting', () => {
+  const shortTopic: PlaylistTopicItem = {
+    ...baseTopic,
+    topicId: 't1',
+    shortVideo: makeVideo('vid_s1', 90, true),
+    under5MinVideo: makeVideo('vid_u1', 210, false),
+    longFormVideo: makeVideo('vid_l1', 1200, false),
+    startSeconds: 120,
+    endSeconds: 900,
+  };
+  const under5Only: PlaylistTopicItem = {
+    ...baseTopic,
+    topicId: 't2',
+    shortVideo: null,
+    under5MinVideo: makeVideo('vid_u2', 240, false),
+    longFormVideo: makeVideo('vid_l2', 1800, false),
+  };
+  const heavyTopic: PlaylistTopicItem = {
+    ...baseTopic,
+    topicId: 't3',
+    isDerivationHeavy: true,
+    shortVideo: makeVideo('vid_s3', 90, true),
+    under5MinVideo: makeVideo('vid_u3', 180, false),
+    longFormVideo: makeVideo('vid_l3', 2400, false),
+  };
+
+  assert.deepEqual(getTopicTimelineMeta(shortTopic, 'long-form'), {
+    label: '13:00',
+    durationSeconds: 780,
+    tier: 'long-form',
+  });
+  assert.deepEqual(getTopicTimelineMeta(shortTopic, 'exam'), {
+    label: 'Short · 1:30',
+    durationSeconds: 90,
+    tier: 'short',
+  });
+  assert.deepEqual(getTopicTimelineMeta(under5Only, 'exam'), {
+    label: 'Quick · 4:00',
+    durationSeconds: 240,
+    tier: 'under5',
+  });
+  assert.deepEqual(getTopicTimelineMeta(heavyTopic, 'exam'), {
+    label: '60s Card · Deep concept',
+    durationSeconds: 60,
+    tier: 'long-fallback',
+  });
+  assert.equal(getTopicTimelineMeta(heavyTopic, 'long-form').label, '40:00');
+
+  const selfTotal = calculateModeTimelineSeconds([shortTopic, under5Only, heavyTopic], 'long-form');
+  const examTotal = calculateModeTimelineSeconds([shortTopic, under5Only, heavyTopic], 'exam');
+  assert.equal(selfTotal, 780 + 1800 + 2400);
+  assert.equal(examTotal, 90 + 240 + 60);
+  assert.equal(formatTotalStudyTime(selfTotal), '1h 23m');
+  assert.equal(formatTotalStudyTime(examTotal), '7m');
+});
+
+test('4-layer language filter helpers enforce ISO codes, strict queries, metadata rejection, and backup swap', () => {
+  // Accurate ISO 639-1 mapping (specifically Marathi=mr, Bengali=bn)
+  assert.equal(getLanguageIsoCode('English'), 'en');
+  assert.equal(getLanguageIsoCode('Hindi'), 'hi');
+  assert.equal(getLanguageIsoCode('Telugu'), 'te');
+  assert.equal(getLanguageIsoCode('Tamil'), 'ta');
+  assert.equal(getLanguageIsoCode('Kannada'), 'kn');
+  assert.equal(getLanguageIsoCode('Malayalam'), 'ml');
+  assert.equal(getLanguageIsoCode('Marathi'), 'mr');
+  assert.equal(getLanguageIsoCode('Bengali'), 'bn');
+
+  assert.equal(isIndianRegionalLanguage('Telugu'), true);
+  assert.equal(isIndianRegionalLanguage('English'), false);
+
+  // Normalization extracts base prefix and ignores undetermined tags
+  assert.equal(normalizeLanguageCode('en-IN'), 'en');
+  assert.equal(normalizeLanguageCode('hi-IN'), 'hi');
+  assert.equal(normalizeLanguageCode('te_IN'), 'te');
+  assert.equal(normalizeLanguageCode('und'), null);
+  assert.equal(normalizeLanguageCode(undefined), null);
+
+  // Strict query construction
+  assert.equal(
+    buildLanguageSearchQuery('Binary Search Trees', 'Telugu', 'long-form'),
+    'Binary Search Trees in Telugu explanation'
+  );
+  assert.equal(
+    buildLanguageSearchQuery('Binary Search Trees', 'Telugu', 'exam'),
+    'Binary Search Trees Telugu #shorts'
+  );
+  assert.equal(
+    buildLanguageSearchQuery('Deadlock Detection', 'English', 'long-form'),
+    'Deadlock Detection explained in English lecture'
+  );
+  assert.equal(
+    buildLanguageSearchQuery('Deadlock Detection', 'English', 'exam'),
+    'Deadlock Detection explained in English #shorts'
+  );
+
+  // Layer 2 hard metadata rejection
+  assert.equal(shouldHardRejectByAudioLanguage('hi-IN', ['Telugu', 'English']), true);
+  assert.equal(shouldHardRejectByAudioLanguage('te-IN', ['Telugu', 'English']), false);
+  assert.equal(shouldHardRejectByAudioLanguage('en-US', ['Telugu', 'English']), false);
+  assert.equal(shouldHardRejectByAudioLanguage('ta', ['English']), true);
+  assert.equal(shouldHardRejectByAudioLanguage(undefined, ['Telugu']), false);
+  assert.equal(shouldHardRejectByAudioLanguage('', ['Telugu']), false);
+
+  // Cache key isolation via sorted ISO codes
+  assert.equal(buildSortedLangCodesKey(['Telugu', 'English']), 'en-te');
+  assert.equal(buildSortedLangCodesKey(['English', 'Telugu']), 'en-te');
+  const teEn = buildTopicCacheKey('Binary Search Trees', ['Telugu', 'English']);
+  const enTe = buildTopicCacheKey('Binary Search Trees', ['English', 'Telugu']);
+  const teOnly = buildTopicCacheKey('Binary Search Trees', ['Telugu']);
+  assert.equal(teEn, enTe);
+  assert.ok(teEn.includes('_en-te_'));
+  assert.ok(teOnly.includes('_te_'));
+  assert.notEqual(teEn, teOnly);
+
+  // Wrong Language? button skips flagged videoId and promotes backup immediately
+  const swapped = resolveTopicPlayback(baseTopic, 'long-form', {}, false, ['longVid03']);
+  assert.equal(swapped.video?.videoId, 'backupVid4');
+  assert.equal(swapped.promotedFromBackup, true);
+
+  const exhausted = resolveTopicPlayback(
+    baseTopic,
+    'long-form',
+    {},
+    false,
+    ['longVid03', 'backupVid4', 'quickVid02', 'shortVid01']
+  );
+  assert.equal(exhausted.video, null);
+});
+

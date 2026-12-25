@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, BookOpen, CopyPlus, Loader2, PlayCircle, Zap } from 'lucide-react';
 import { fetchSharedPlaylist } from '../lib/firestoreService';
 import type { PlaylistRecord } from '../types';
+import { getTopicTimelineMeta } from '../utils/studyLogic';
 
 interface SharePreviewPageProps {
   playlistId: string;
@@ -165,7 +166,7 @@ export function SharePreviewPage({
                             <span className="text-[#0F172A]">{topic.title}</span>
                           </span>
                           <span className="text-xs text-[#64748B] whitespace-nowrap shrink-0 tabular-nums">
-                            {topic.longFormVideo?.durationFormatted || topic.under5MinVideo?.durationFormatted || 'Curated'}
+                            {getTopicTimelineMeta(topic, playlist.defaultMode).label}
                           </span>
                         </li>
                       ))}

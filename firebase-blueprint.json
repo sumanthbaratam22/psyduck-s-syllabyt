@@ -38,6 +38,9 @@
         "endSeconds": { "type": "integer" },
         "timestampSource": { "type": "string", "enum": ["chapters", "transcript", "community", "full"] },
         "timestampSummary": { "type": "string", "maxLength": 200 },
+        "preferredLanguages": { "type": "array" },
+        "detectedLanguage": { "type": "string", "maxLength": 60 },
+        "languageMatch": { "type": "string", "enum": ["exact", "english_fallback", "none"] },
         "source": { "type": "string", "enum": ["youtube", "cache", "curated-fallback"] },
         "createdBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -142,6 +145,20 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["cacheKey", "videoId", "topicTitle", "createdBy", "updatedAt"]
+    },
+    "LanguageFlag": {
+      "title": "LanguageFlag",
+      "description": "Per-user wrong-language mismatch report for a video under a specific language topic cache key.",
+      "type": "object",
+      "properties": {
+        "cacheKey": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "videoId": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "reportedBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "preferredLanguages": { "type": "array" },
+        "detectedLanguage": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["cacheKey", "videoId", "reportedBy", "preferredLanguages", "createdAt"]
     }
   },
   "firestore": {
@@ -176,6 +193,10 @@
     "/revisionCache/{cacheKey}": {
       "schema": { "$ref": "#/entities/RevisionCache" },
       "description": "Cached AI revision aids (flashcards, summary, mind map) per topic/video."
+    },
+    "/languageFlags/{flagId}": {
+      "schema": { "$ref": "#/entities/LanguageFlag" },
+      "description": "Wrong-language mismatch reports keyed by cacheKey_videoId_uid."
     }
   }
 }

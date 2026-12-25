@@ -39,22 +39,130 @@ export function stableHash(input: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-export function buildTopicCacheKey(topic: string, language: string): string {
-  const normTopic = normalizeText(topic) || 'topic';
-  const normLang = normalizeText(language) || 'english';
-  const digest = stableHash(`${normTopic}|${normLang}`);
-  const prefix = normTopic.slice(0, 48);
-  return `${prefix}_${normLang}_${digest}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
+export const LANGUAGE_ISO_MAP: Record<string, string> = {
+  English: 'en',
+  Hindi: 'hi',
+  Telugu: 'te',
+  Tamil: 'ta',
+  Kannada: 'kn',
+  Malayalam: 'ml',
+  Marathi: 'mr',
+  Bengali: 'bn',
+};
+
+export const INDIAN_REGIONAL_ISO_CODES = new Set(['hi', 'te', 'ta', 'kn', 'ml', 'mr', 'bn']);
+
+/**
+ * Normalize a BCP-47/ISO language tag to its base 2-letter lowercase prefix (e.g., "en-IN" -> "en").
+ */
+export function normalizeLanguageCode(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'und' || trimmed === 'zxx' || trimmed === 'unknown') return null;
+  const base = trimmed.split(/[-_\s]/)[0];
+  return /^[a-z]{2,3}$/.test(base) ? base : null;
 }
 
-export function buildSyllabusCacheKey(syllabus: SyllabusStructure, language: string): string {
+/**
+ * Map a human-readable language name (or existing ISO tag) to its ISO 639-1 code.
+ */
+export function getLanguageIsoCode(language: string): string {
+  if (!language || typeof language !== 'string') return 'en';
+  const trimmed = language.trim();
+  const exactEntry = Object.entries(LANGUAGE_ISO_MAP).find(
+    ([name]) => name.toLowerCase() === trimmed.toLowerCase()
+  );
+  if (exactEntry) return exactEntry[1];
+  return normalizeLanguageCode(trimmed) || 'en';
+}
+
+export function isIndianRegionalLanguage(languageOrCode: string): boolean {
+  return INDIAN_REGIONAL_ISO_CODES.has(getLanguageIsoCode(languageOrCode));
+}
+
+export function normalizePreferredLanguages(languages: string[] | string | undefined): string[] {
+  const rawList = Array.isArray(languages)
+    ? languages
+    : typeof languages === 'string' && languages.trim()
+    ? [languages]
+    : ['English'];
+  const seenCodes = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of rawList) {
+    const clean = String(item || '').trim();
+    if (!clean) continue;
+    const code = getLanguageIsoCode(clean);
+    if (!seenCodes.has(code)) {
+      seenCodes.add(code);
+      const canonical = Object.keys(LANGUAGE_ISO_MAP).find(
+        (name) => LANGUAGE_ISO_MAP[name] === code
+      );
+      normalized.push(canonical || clean);
+    }
+  }
+  return normalized.length > 0 ? normalized : ['English'];
+}
+
+/**
+ * Build a strict YouTube search query enforcing the user's preferred language.
+ */
+export function buildLanguageSearchQuery(
+  topic: string,
+  primaryLanguage: string,
+  studyMode: StudyMode = 'long-form'
+): string {
+  const cleanTopic = topic.trim();
+  const code = getLanguageIsoCode(primaryLanguage);
+  if (code !== 'en') {
+    if (studyMode === 'exam') {
+      return `${cleanTopic} ${primaryLanguage.trim()} #shorts`;
+    }
+    return `${cleanTopic} in ${primaryLanguage.trim()} explanation`;
+  }
+  if (studyMode === 'exam') {
+    return `${cleanTopic} explained in English #shorts`;
+  }
+  return `${cleanTopic} explained in English lecture`;
+}
+
+/**
+ * Return true if defaultAudioLanguage is explicitly set to a language NOT in preferredLanguages.
+ * Missing/undefined/undetermined audio language returns false so Gemini Layer 3 inspects it.
+ */
+export function shouldHardRejectByAudioLanguage(
+  defaultAudioLanguage: string | null | undefined,
+  preferredLanguages: string[]
+): boolean {
+  const baseCode = normalizeLanguageCode(defaultAudioLanguage);
+  if (!baseCode) return false;
+  const allowed = new Set(normalizePreferredLanguages(preferredLanguages).map(getLanguageIsoCode));
+  return !allowed.has(baseCode);
+}
+
+/**
+ * Build a deterministic sorted ISO code key segment (e.g., ["Telugu", "English"] -> "en-te").
+ */
+export function buildSortedLangCodesKey(languages: string[] | string): string {
+  const list = normalizePreferredLanguages(languages);
+  return Array.from(new Set(list.map(getLanguageIsoCode))).sort().join('-') || 'en';
+}
+
+export function buildTopicCacheKey(topic: string, languages: string | string[]): string {
+  const normTopic = normalizeText(topic) || 'topic';
+  const sortedLangCodes = buildSortedLangCodesKey(languages);
+  const digest = stableHash(`${normTopic}|${sortedLangCodes}`);
+  const prefix = normTopic.slice(0, 48);
+  return `${prefix}_${sortedLangCodes}_${digest}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
+}
+
+export function buildSyllabusCacheKey(syllabus: SyllabusStructure, languages: string | string[]): string {
   const canonicalTopics = syllabus.units
     .map((u) => `${u.unitNumber}:${u.topics.map(normalizeText).filter(Boolean).sort().join(',')}`)
     .sort()
     .join('|');
-  const normLang = normalizeText(language) || 'english';
-  const digest = stableHash(`${normalizeText(syllabus.subjectTitle)}|${canonicalTopics}|${normLang}`);
-  return `syl_${normLang}_${digest}`.slice(0, 120);
+  const sortedLangCodes = buildSortedLangCodesKey(languages);
+  const digest = stableHash(`${normalizeText(syllabus.subjectTitle)}|${canonicalTopics}|${sortedLangCodes}`);
+  return `syl_${sortedLangCodes}_${digest}`.slice(0, 120);
 }
 
 export function makeTopicId(unitNumber: number, topicIndex: number, title: string): string {
@@ -112,18 +220,20 @@ export function shouldDemoteVideo(aggregate?: Pick<VideoVoteAggregate, 'likes' |
 export function selectBestRankedVideo(
   primary: VideoCandidate | null,
   backups: VideoCandidate[],
-  votesByVideoId: Record<string, Pick<VideoVoteAggregate, 'likes' | 'dislikes'>>
+  votesByVideoId: Record<string, Pick<VideoVoteAggregate, 'likes' | 'dislikes'>>,
+  excludedVideoIds: string[] = []
 ): { video: VideoCandidate | null; promotedFromBackup: boolean } {
-  if (!primary && backups.length === 0) {
-    return { video: null, promotedFromBackup: false };
-  }
-
+  const excludedSet = new Set(excludedVideoIds);
   const orderedPool: VideoCandidate[] = [];
-  if (primary) orderedPool.push(primary);
+  if (primary && !excludedSet.has(primary.videoId)) orderedPool.push(primary);
   for (const b of backups) {
-    if (!orderedPool.some((item) => item.videoId === b.videoId)) {
+    if (!excludedSet.has(b.videoId) && !orderedPool.some((item) => item.videoId === b.videoId)) {
       orderedPool.push(b);
     }
+  }
+
+  if (orderedPool.length === 0) {
+    return { video: null, promotedFromBackup: false };
   }
 
   const viable = orderedPool.filter((c) => !shouldDemoteVideo(votesByVideoId[c.videoId]));
@@ -157,19 +267,33 @@ export function resolveTopicPlayback(
   topic: PlaylistTopicItem,
   mode: StudyMode,
   votesByVideoId: Record<string, Pick<VideoVoteAggregate, 'likes' | 'dislikes'>> = {},
-  forceLongForm = false
+  forceLongForm = false,
+  excludedVideoIds: string[] = []
 ): ResolvedTopicPlayback {
+  const excludedSet = new Set(excludedVideoIds);
+  const validShort =
+    topic.shortVideo && !excludedSet.has(topic.shortVideo.videoId) ? topic.shortVideo : null;
+  const validUnder5 =
+    topic.under5MinVideo && !excludedSet.has(topic.under5MinVideo.videoId) ? topic.under5MinVideo : null;
+  const validLong =
+    topic.longFormVideo && !excludedSet.has(topic.longFormVideo.videoId) ? topic.longFormVideo : null;
+
   if (mode === 'long-form' || forceLongForm) {
+    const fallbackTail = [validUnder5, validShort].filter((v): v is VideoCandidate => Boolean(v));
     const { video, promotedFromBackup } = selectBestRankedVideo(
-      topic.longFormVideo || topic.under5MinVideo || topic.shortVideo,
-      topic.backupVideos,
-      votesByVideoId
+      validLong,
+      [...topic.backupVideos, ...fallbackTail],
+      votesByVideoId,
+      excludedVideoIds
+    );
+    const replacedExcludedPrimary = Boolean(
+      topic.longFormVideo && excludedSet.has(topic.longFormVideo.videoId) && video
     );
     return {
       activeTier: 'long-form',
       video,
       fallbackToLongFormCard: false,
-      promotedFromBackup,
+      promotedFromBackup: promotedFromBackup || replacedExcludedPrimary,
       reason: forceLongForm
         ? 'Switched to full-length lecture for deeper explanation'
         : 'Regular self-study full-length lecture',
@@ -181,7 +305,7 @@ export function resolveTopicPlayback(
   if (topic.isDerivationHeavy) {
     return {
       activeTier: 'long-fallback',
-      video: topic.longFormVideo,
+      video: validLong,
       fallbackToLongFormCard: true,
       promotedFromBackup: false,
       reason: 'This topic involves derivations or multi-step math where a full lecture is clearer.',
@@ -190,15 +314,15 @@ export function resolveTopicPlayback(
 
   // Tier 1: Verified Educational Short (45s–180s)
   if (
-    topic.shortVideo &&
-    topic.shortVideo.isVerifiedShort !== false &&
-    topic.shortVideo.durationSeconds >= 45 &&
-    topic.shortVideo.durationSeconds <= 180 &&
-    !shouldDemoteVideo(votesByVideoId[topic.shortVideo.videoId])
+    validShort &&
+    validShort.isVerifiedShort !== false &&
+    validShort.durationSeconds >= 45 &&
+    validShort.durationSeconds <= 180 &&
+    !shouldDemoteVideo(votesByVideoId[validShort.videoId])
   ) {
     return {
       activeTier: 'short',
-      video: topic.shortVideo,
+      video: validShort,
       fallbackToLongFormCard: false,
       promotedFromBackup: false,
       reason: 'Verified quick explainer Short (45s–3m)',
@@ -207,14 +331,14 @@ export function resolveTopicPlayback(
 
   // Tier 2: Standard YouTube video under 5 minutes (<= 300s)
   if (
-    topic.under5MinVideo &&
-    topic.under5MinVideo.durationSeconds > 0 &&
-    topic.under5MinVideo.durationSeconds <= 300 &&
-    !shouldDemoteVideo(votesByVideoId[topic.under5MinVideo.videoId])
+    validUnder5 &&
+    validUnder5.durationSeconds > 0 &&
+    validUnder5.durationSeconds <= 300 &&
+    !shouldDemoteVideo(votesByVideoId[validUnder5.videoId])
   ) {
     return {
       activeTier: 'under5',
-      video: topic.under5MinVideo,
+      video: validUnder5,
       fallbackToLongFormCard: false,
       promotedFromBackup: false,
       reason: 'Quick explainer video under 5 minutes',
@@ -224,11 +348,109 @@ export function resolveTopicPlayback(
   // Tier 3: Long-Form Recommendation Card + 60-Second AI Cheat Card
   return {
     activeTier: 'long-fallback',
-    video: topic.longFormVideo,
+    video: validLong,
     fallbackToLongFormCard: true,
     promotedFromBackup: false,
     reason: 'No concise Short or under-5-minute lecture matched this concept accurately.',
   };
+}
+
+export interface TopicTimelineMeta {
+  label: string;
+  durationSeconds: number;
+  tier: ExamTier | 'long-form';
+}
+
+/**
+ * Compute the display timeline label and effective duration for a topic row
+ * so the syllabus timeline always matches the active study mode.
+ */
+export function getTopicTimelineMeta(
+  topic: PlaylistTopicItem,
+  mode: StudyMode,
+  votesByVideoId: Record<string, Pick<VideoVoteAggregate, 'likes' | 'dislikes'>> = {}
+): TopicTimelineMeta {
+  const resolved = resolveTopicPlayback(topic, mode, votesByVideoId, false);
+
+  if (mode === 'exam') {
+    if (resolved.activeTier === 'short' && resolved.video) {
+      return {
+        label: `Short · ${resolved.video.durationFormatted}`,
+        durationSeconds: resolved.video.durationSeconds,
+        tier: 'short',
+      };
+    }
+    if (resolved.activeTier === 'under5' && resolved.video) {
+      return {
+        label: `Quick · ${resolved.video.durationFormatted}`,
+        durationSeconds: resolved.video.durationSeconds,
+        tier: 'under5',
+      };
+    }
+    return {
+      label: topic.isDerivationHeavy ? '60s Card · Deep concept' : '60s Cheat Card',
+      durationSeconds: 60,
+      tier: 'long-fallback',
+    };
+  }
+
+  // Self-Study (long-form) mode
+  if (resolved.video) {
+    const start =
+      typeof topic.startSeconds === 'number' && topic.startSeconds > 0
+        ? Math.floor(topic.startSeconds)
+        : 0;
+    const hasEnd =
+      typeof topic.endSeconds === 'number' &&
+      topic.endSeconds > start &&
+      topic.endSeconds <= resolved.video.durationSeconds;
+    if (start > 0 || hasEnd) {
+      const end = hasEnd ? Math.floor(topic.endSeconds as number) : resolved.video.durationSeconds;
+      const clippedSeconds = Math.max(0, end - start);
+      if (clippedSeconds > 0) {
+        return {
+          label: formatDuration(clippedSeconds),
+          durationSeconds: clippedSeconds,
+          tier: 'long-form',
+        };
+      }
+    }
+    return {
+      label: resolved.video.durationFormatted || (topic.isDerivationHeavy ? 'Deep concept' : 'Curated'),
+      durationSeconds: resolved.video.durationSeconds || 0,
+      tier: 'long-form',
+    };
+  }
+
+  return {
+    label: topic.isDerivationHeavy ? 'Deep concept' : 'Curated',
+    durationSeconds: 0,
+    tier: 'long-form',
+  };
+}
+
+export function calculateModeTimelineSeconds(
+  topics: PlaylistTopicItem[],
+  mode: StudyMode,
+  votesByVideoId: Record<string, Pick<VideoVoteAggregate, 'likes' | 'dislikes'>> = {}
+): number {
+  return topics.reduce(
+    (sum, topic) => sum + getTopicTimelineMeta(topic, mode, votesByVideoId).durationSeconds,
+    0
+  );
+}
+
+export function formatTotalStudyTime(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0));
+  if (safe === 0) return '';
+  if (safe < 60) return '<1m';
+  const totalMinutes = Math.round(safe / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  return `${totalMinutes}m`;
 }
 
 /**

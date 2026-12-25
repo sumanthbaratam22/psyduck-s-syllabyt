@@ -9,13 +9,20 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import type { PlaylistRecord, PlaylistTopicItem } from '../types';
-import { calculateProgressStats } from '../utils/studyLogic';
+import type { PlaylistRecord, PlaylistTopicItem, StudyMode, VideoVoteAggregate } from '../types';
+import {
+  calculateModeTimelineSeconds,
+  calculateProgressStats,
+  formatTotalStudyTime,
+  getTopicTimelineMeta,
+} from '../utils/studyLogic';
 
 interface SyllabusSidebarProps {
   playlists: PlaylistRecord[];
   activePlaylist: PlaylistRecord | null;
   activeTopicId: string;
+  studyMode: StudyMode;
+  votesByVideoId?: Record<string, VideoVoteAggregate>;
   onSelectPlaylist: (playlistId: string) => void;
   onSelectTopic: (topic: PlaylistTopicItem) => void;
   onToggleComplete: (topicId: string) => void;
@@ -29,6 +36,8 @@ export function SyllabusSidebar({
   playlists,
   activePlaylist,
   activeTopicId,
+  studyMode,
+  votesByVideoId = {},
   onSelectPlaylist,
   onSelectTopic,
   onToggleComplete,
@@ -42,6 +51,11 @@ export function SyllabusSidebar({
   const stats = activePlaylist
     ? calculateProgressStats(activePlaylist.topics, activePlaylist.completedTopicIds)
     : { total: 0, completed: 0, percent: 0, upNextTopic: null };
+
+  const totalModeSeconds = activePlaylist
+    ? calculateModeTimelineSeconds(activePlaylist.topics, studyMode, votesByVideoId)
+    : 0;
+  const totalModeLabel = formatTotalStudyTime(totalModeSeconds);
 
   const completedSet = new Set(activePlaylist?.completedTopicIds || []);
 
@@ -142,10 +156,22 @@ export function SyllabusSidebar({
                 style={{ width: `${stats.percent}%` }}
               />
             </div>
-            <div className="flex items-center gap-2 text-xs text-[#475569] pt-0.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#475569] pt-0.5">
               <span>{activePlaylist.language}</span>
               <span aria-hidden="true">·</span>
               <span>{activePlaylist.units.length} units</span>
+              {totalModeLabel && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={`font-medium tabular-nums ${
+                      studyMode === 'exam' ? 'text-[#B45309]' : 'text-[#4338CA]'
+                    }`}
+                  >
+                    {studyMode === 'exam' ? 'Exam' : 'Self-Study'} ~{totalModeLabel}
+                  </span>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -203,6 +229,7 @@ export function SyllabusSidebar({
                       const isDone = completedSet.has(topic.topicId);
                       const isActive = topic.topicId === activeTopicId;
                       const isUpNext = stats.upNextTopic?.topicId === topic.topicId;
+                      const timelineMeta = getTopicTimelineMeta(topic, studyMode, votesByVideoId);
 
                       return (
                         <li
@@ -247,10 +274,16 @@ export function SyllabusSidebar({
                                   <span aria-hidden="true">·</span>
                                 </>
                               )}
-                              <span>
-                                {topic.isDerivationHeavy
-                                  ? 'Deep concept'
-                                  : topic.longFormVideo?.durationFormatted || topic.under5MinVideo?.durationFormatted || 'Curated'}
+                              <span
+                                className={
+                                  studyMode === 'exam'
+                                    ? timelineMeta.tier === 'long-fallback'
+                                      ? 'text-[#B45309] font-medium'
+                                      : 'text-[#D97706] font-medium'
+                                    : undefined
+                                }
+                              >
+                                {timelineMeta.label}
                               </span>
                             </span>
                           </button>

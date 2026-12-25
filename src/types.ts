@@ -73,7 +73,10 @@ export interface VideoTimestampInfo {
   endSeconds: number | null;
   timestampSource: TimestampSource;
   timestampSummary?: string;
+  debugReason?: string;
 }
+
+export type LanguageMatchStatus = 'exact' | 'english_fallback' | 'none';
 
 export interface VideoCandidate {
   videoId: string;
@@ -86,6 +89,10 @@ export interface VideoCandidate {
   descriptionSnippet: string;
   isVerifiedShort?: boolean;
   publishedAt?: string;
+  defaultAudioLanguage?: string;
+  defaultLanguage?: string;
+  detectedLanguage?: string;
+  languageMatch?: LanguageMatchStatus;
 }
 
 export interface CheatCard {
@@ -108,6 +115,9 @@ export interface TopicCacheEntry {
   endSeconds?: number | null;
   timestampSource?: TimestampSource;
   timestampSummary?: string;
+  preferredLanguages?: string[];
+  detectedLanguage?: string;
+  languageMatch?: LanguageMatchStatus;
   source: 'youtube' | 'cache' | 'curated-fallback';
   updatedAtMs: number;
 }
@@ -119,6 +129,9 @@ export interface PlaylistTopicItem {
   title: string;
   cacheKey: string;
   language: string;
+  preferredLanguages?: string[];
+  detectedLanguage?: string;
+  languageMatch?: LanguageMatchStatus;
   isDerivationHeavy: boolean;
   shortVideo: VideoCandidate | null;
   under5MinVideo: VideoCandidate | null;

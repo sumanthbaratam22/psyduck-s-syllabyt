@@ -6,6 +6,7 @@ import {
   Circle,
   Clock,
   ExternalLink,
+  Flag,
   Lightbulb,
   Loader2,
   MapPin,
@@ -38,11 +39,13 @@ interface VideoPlayerStageProps {
   hasNextTopic: boolean;
   resolvingTimestamps?: boolean;
   votesByVideoId: Record<string, VideoVoteAggregate>;
+  excludedVideoIds?: string[];
   onChangeMode: (mode: StudyMode) => void;
   onForceLongForm: (forced: boolean) => void;
   onToggleComplete: () => void;
   onNextTopic: () => void;
   onVote: (videoId: string, vote: 'like' | 'dislike') => void;
+  onReportWrongLanguage?: (videoId: string, detectedLanguage?: string) => void;
   onPinTopicStart: (startSeconds: number) => Promise<void>;
   onOpenCreate: () => void;
 }
@@ -56,11 +59,13 @@ export function VideoPlayerStage({
   hasNextTopic,
   resolvingTimestamps = false,
   votesByVideoId,
+  excludedVideoIds = [],
   onChangeMode,
   onForceLongForm,
   onToggleComplete,
   onNextTopic,
   onVote,
+  onReportWrongLanguage,
   onPinTopicStart,
   onOpenCreate,
 }: VideoPlayerStageProps) {
@@ -99,8 +104,10 @@ export function VideoPlayerStage({
     );
   }
 
-  const resolved = resolveTopicPlayback(topic, studyMode, votesByVideoId, forceLongForm);
+  const resolved = resolveTopicPlayback(topic, studyMode, votesByVideoId, forceLongForm, excludedVideoIds);
   const video = resolved.video;
+  const isEnglishFallback =
+    video?.languageMatch === 'english_fallback' || topic.languageMatch === 'english_fallback';
   const voteStats: VideoVoteAggregate = video
     ? votesByVideoId[video.videoId] || { videoId: video.videoId, likes: 0, dislikes: 0, userVote: null }
     : { videoId: '', likes: 0, dislikes: 0, userVote: null };
@@ -464,6 +471,11 @@ export function VideoPlayerStage({
                 <h2 className="font-heading text-base sm:text-lg font-semibold text-[#0F172A] leading-snug">
                   {video.title}
                 </h2>
+                {isEnglishFallback && (
+                  <p className="inline-flex items-center gap-1.5 px-2.5 py-1 mt-1 rounded-md bg-[#FEF3C7] border border-amber-200 text-xs font-medium text-[#B45309]">
+                    English fallback — no {topic.language} video found
+                  </p>
+                )}
                 {topic.timestampSummary && hasPrecisionClip && !watchFullOverride && (
                   <p className="text-xs text-[#475569] leading-relaxed">{topic.timestampSummary}</p>
                 )}
@@ -512,6 +524,17 @@ export function VideoPlayerStage({
                   <ThumbsDown className="w-3.5 h-3.5" />
                   <span className="tabular-nums">{voteStats.dislikes}</span>
                 </button>
+                {onReportWrongLanguage && (
+                  <button
+                    type="button"
+                    onClick={() => onReportWrongLanguage(video.videoId, video.detectedLanguage || topic.detectedLanguage)}
+                    aria-label="Report wrong language and switch to next backup video"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#E2E8F0] bg-white text-[#475569] hover:border-amber-300 hover:bg-[#FEF3C7]/60 hover:text-[#B45309] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                    Wrong Language?
+                  </button>
+                )}
                 {forceLongForm && studyMode === 'exam' && (
                   <button
                     type="button"

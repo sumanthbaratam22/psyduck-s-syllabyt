@@ -54,12 +54,18 @@ service cloud.firestore {
         && (!('timestampSummary' in data) || (data.timestampSummary is string && data.timestampSummary.size() <= 200));
     }
 
+    function isValidTopicLanguageFields(data) {
+      return (!('preferredLanguages' in data) || (data.preferredLanguages is list && data.preferredLanguages.size() >= 1 && data.preferredLanguages.size() <= 6))
+        && (!('detectedLanguage' in data) || (data.detectedLanguage is string && data.detectedLanguage.size() <= 60))
+        && (!('languageMatch' in data) || (data.languageMatch in ['exact', 'english_fallback', 'none']));
+    }
+
     function isValidTopicCacheShape(data) {
       return data.keys().hasAll([
           'cacheKey', 'normalizedTopic', 'language', 'displayTopic', 'isDerivationHeavy', 'backupVideos', 'cheatCard', 'source', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'cacheKey', 'normalizedTopic', 'language', 'displayTopic', 'isDerivationHeavy', 'shortVideo', 'under5MinVideo', 'longFormVideo', 'backupVideos', 'cheatCard', 'startSeconds', 'endSeconds', 'timestampSource', 'timestampSummary', 'source', 'createdBy', 'createdAt', 'updatedAt'
+          'cacheKey', 'normalizedTopic', 'language', 'displayTopic', 'isDerivationHeavy', 'shortVideo', 'under5MinVideo', 'longFormVideo', 'backupVideos', 'cheatCard', 'startSeconds', 'endSeconds', 'timestampSource', 'timestampSummary', 'preferredLanguages', 'detectedLanguage', 'languageMatch', 'source', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.cacheKey is string && isValidId(data.cacheKey)
         && data.normalizedTopic is string && data.normalizedTopic.size() <= 120
@@ -69,6 +75,7 @@ service cloud.firestore {
         && data.backupVideos is list && data.backupVideos.size() <= 5
         && data.cheatCard is map
         && isValidTopicTimestampFields(data)
+        && isValidTopicLanguageFields(data)
         && data.source in ['youtube', 'cache', 'curated-fallback']
         && data.createdBy is string && data.createdBy.size() <= 128
         && data.createdAt is timestamp
@@ -165,6 +172,17 @@ service cloud.firestore {
         && (!('flowchart' in data) || (data.flowchart is map))
         && data.createdBy is string && data.createdBy.size() <= 128
         && data.updatedAt is timestamp;
+    }
+
+    function isValidLanguageFlag(data) {
+      return data.keys().hasAll(['cacheKey', 'videoId', 'reportedBy', 'preferredLanguages', 'createdAt'])
+        && data.keys().hasOnly(['cacheKey', 'videoId', 'reportedBy', 'preferredLanguages', 'detectedLanguage', 'createdAt'])
+        && data.cacheKey is string && isValidId(data.cacheKey)
+        && data.videoId is string && isValidId(data.videoId) && data.videoId.size() <= 40
+        && data.reportedBy is string && isValidId(data.reportedBy) && data.reportedBy == request.auth.uid
+        && data.preferredLanguages is list && data.preferredLanguages.size() >= 1 && data.preferredLanguages.size() <= 6
+        && (!('detectedLanguage' in data) || (data.detectedLanguage is string && data.detectedLanguage.size() <= 60))
+        && data.createdAt is timestamp;
     }
 
     // 1. Private User Profiles (contains email PII)
@@ -311,6 +329,16 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['flashcards', 'summary', 'mindMap', 'flowchart', 'updatedAt']);
       allow delete: if false;
+    }
+
+    // 8. Wrong-Language Mismatch Reports (per user, per video, per language cacheKey)
+    match /languageFlags/{flagId} {
+      allow get: if isSignedIn() && isValidId(flagId) && existing().reportedBy == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.reportedBy == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(flagId)
+        && isValidLanguageFlag(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

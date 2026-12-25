@@ -7,19 +7,27 @@ import multer from 'multer';
 import mammoth from 'mammoth';
 import { GoogleGenAI } from '@google/genai';
 import {
+  buildLanguageSearchQuery,
   buildTopicCacheKey,
   extractChaptersFromDescription,
   formatDuration,
   formatTimestamp,
+  getLanguageIsoCode,
+  isIndianRegionalLanguage,
   normalizeFlowchartDiagram,
+  normalizeLanguageCode,
   normalizeMindMapDiagram,
+  normalizePreferredLanguages,
   normalizeText,
   parseIsoDuration,
   sanitizeYoutubeVideoId,
+  shouldHardRejectByAudioLanguage,
 } from '../src/utils/studyLogic.ts';
 import type {
   CheatCard,
   FlashcardItem,
+  LanguageMatchStatus,
+  StudyMode,
   SummaryContent,
   SyllabusStructure,
   VideoCandidate,
@@ -354,9 +362,10 @@ function sanitizeTimestampRange(
 
 /**
  * 3-Tier Precision Timestamp Waterfall:
- * Tier 1: Parse chapter timestamps from video description + pick range via gemini-3.5-flash-lite.
- * Tier 2: Fetch timed captions on backend (allowlisted YouTube host) + pick range via gemini-3.5-flash-lite.
- * Tier 3: Safe fallback to { startSeconds: 0, endSeconds: null, timestampSource: 'full' }.
+ * Tier 1: Parse MM:SS / HH:MM:SS chapter timestamps from snippet.description + match via gemini-3.5-flash-lite.
+ * Tier 2: Pass the YouTube URL directly to gemini-3.5-flash-lite (resilient on Vercel/datacenter IPs where scrapers are blocked),
+ *         with optional timed-transcript backup only if direct video analysis throws.
+ * Tier 3: Safe fallback to { startSeconds: 0, endSeconds: null, timestampSource: 'full' } with debugReason.
  */
 async function resolveTopicTimestamps(
   ai: GoogleGenAI | null,
@@ -364,16 +373,40 @@ async function resolveTopicTimestamps(
   fullDescription: string,
   durationSeconds: number,
   topicTitle: string,
-  subjectTitle: string
+  subjectTitle: string,
+  initialNotes: string[] = []
 ): Promise<VideoTimestampInfo> {
-  const safeFallback: VideoTimestampInfo = {
-    startSeconds: 0,
-    endSeconds: null,
-    timestampSource: 'full',
+  const safeId = sanitizeYoutubeVideoId(videoId);
+  const reasons: string[] = [...initialNotes];
+
+  const logAndReturn = (info: VideoTimestampInfo): VideoTimestampInfo => {
+    console.log('[timestamps]', {
+      videoId: safeId || videoId,
+      topicTitle,
+      timestampSource: info.timestampSource,
+      startSeconds: info.startSeconds,
+      endSeconds: info.endSeconds,
+      debugReason: info.debugReason || 'ok',
+    });
+    return info;
   };
 
-  if (!ai || !sanitizeYoutubeVideoId(videoId)) {
-    return safeFallback;
+  if (!ai) {
+    return logAndReturn({
+      startSeconds: 0,
+      endSeconds: null,
+      timestampSource: 'full',
+      debugReason: [...reasons, 'gemini_api_key_missing'].join(' | '),
+    });
+  }
+
+  if (!safeId) {
+    return logAndReturn({
+      startSeconds: 0,
+      endSeconds: null,
+      timestampSource: 'full',
+      debugReason: [...reasons, 'invalid_video_id'].join(' | '),
+    });
   }
 
   const timestampSchema = {
@@ -386,18 +419,23 @@ async function resolveTopicTimestamps(
     required: ['startSeconds', 'endSeconds', 'summary'],
   };
 
-  // Tier 1: Description Chapters
+  const durationHint =
+    durationSeconds > 0
+      ? `${durationSeconds} seconds (${formatTimestamp(durationSeconds)})`
+      : 'unknown';
+
+  // Tier 1: Description Chapters (MM:SS / HH:MM:SS)
   const chapters = extractChaptersFromDescription(fullDescription);
-  if (chapters.length >= 2) {
+  if (chapters.length >= 1) {
     try {
       const prompt = `You are selecting the exact video segment for the college syllabus topic "${topicTitle}"${subjectTitle ? ` in "${subjectTitle}"` : ''}.
-Video total duration: ${durationSeconds} seconds (${formatTimestamp(durationSeconds)}).
+Video total duration: ${durationHint}.
 Available description chapters:
 ${chapters.map((c) => `- ${c.timeFormatted} (${c.timeSeconds}s): ${c.title}`).join('\n')}
 
 Rules:
 - Skip channel intros, greetings, sponsor reads, exam pep talks, and unrelated topics.
-- Set startSeconds to the exact chapter start where "${topicTitle}" begins explaining.
+- Set startSeconds to the exact chapter start (integer seconds) where "${topicTitle}" begins explaining.
 - Set endSeconds to the start of the next unrelated chapter (or null if it runs until the end of the video).
 - If the whole video covers "${topicTitle}" starting right after an intro, start right after the intro.
 - summary: concise 1-sentence note (max 140 chars) describing what plays in this segment.`;
@@ -422,24 +460,80 @@ Rules:
 
       const range = sanitizeTimestampRange(parsed.startSeconds, parsed.endSeconds, durationSeconds);
       if (range.startSeconds > 0 || range.endSeconds !== null) {
-        return {
+        return logAndReturn({
           startSeconds: range.startSeconds,
           endSeconds: range.endSeconds,
           timestampSource: 'chapters',
           timestampSummary: parsed.summary ? String(parsed.summary).trim().slice(0, 180) : undefined,
-        };
+          debugReason: `tier1_chapters_matched(${chapters.length})`,
+        });
       }
-    } catch {
-      // Proceed silently to Tier 2
+      reasons.push(`tier1_chapters_returned_full_range(parsed=${JSON.stringify({ s: parsed.startSeconds, e: parsed.endSeconds })})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      reasons.push(`tier1_chapters_error:${msg.slice(0, 140)}`);
     }
+  } else {
+    reasons.push(fullDescription ? 'tier1_no_chapters_in_description' : 'tier1_empty_description');
   }
 
-  // Tier 2: Timed Transcript Fallback
+  // Tier 2: Direct YouTube URL analysis via gemini-3.5-flash-lite (avoids scraper IP blocks on Vercel)
+  let tier2DirectFailed = false;
   try {
-    const transcript = await fetchYoutubeTimedTranscript(videoId);
-    if (transcript.length > 80) {
-      const prompt = `You are finding the exact start and end timestamps where the college syllabus topic "${topicTitle}"${subjectTitle ? ` in "${subjectTitle}"` : ''} is explained.
-Video total duration: ${durationSeconds} seconds (${formatTimestamp(durationSeconds)}).
+    const youtubeUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(safeId)}`;
+    const prompt = `Watch this YouTube video and find the exact integer timestamps where the college syllabus topic "${topicTitle}"${subjectTitle ? ` in "${subjectTitle}"` : ''} is actually taught.
+Video total duration: ${durationHint}.
+
+Return strict JSON matching the schema with:
+- startSeconds: integer seconds where the actual explanation begins (explicitly skip channel intros, greetings, logo stings, subscribe reminders, sponsor reads, and unrelated prior topics). If the topic truly begins within the first 10 seconds with zero intro/fluff, return 0.
+- endSeconds: integer seconds where this topic finishes before unrelated wrap-up/outro/next topic, or null if it runs to the end of the video.
+- summary: concise 1-sentence note (max 140 chars) describing what plays in this segment.`;
+
+    const interaction = await ai.interactions.create({
+      model: MODEL_NAME,
+      input: [
+        { type: 'video', uri: youtubeUrl },
+        { type: 'text', text: prompt },
+      ],
+      generation_config: { thinking_level: 'minimal' },
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: timestampSchema,
+      },
+    });
+
+    const parsed = parseModelJson<{
+      startSeconds?: number;
+      endSeconds?: number | null;
+      summary?: string;
+    }>(interaction.output_text, {});
+
+    const range = sanitizeTimestampRange(parsed.startSeconds, parsed.endSeconds, durationSeconds);
+    if (range.startSeconds > 0 || range.endSeconds !== null) {
+      return logAndReturn({
+        startSeconds: range.startSeconds,
+        endSeconds: range.endSeconds,
+        timestampSource: 'transcript',
+        timestampSummary: parsed.summary ? String(parsed.summary).trim().slice(0, 180) : undefined,
+        debugReason: 'tier2_gemini_youtube_url_matched',
+      });
+    }
+    reasons.push(`tier2_gemini_youtube_returned_full_range(parsed=${JSON.stringify({ s: parsed.startSeconds, e: parsed.endSeconds })})`);
+  } catch (err) {
+    tier2DirectFailed = true;
+    const msg = err instanceof Error ? err.message : String(err);
+    reasons.push(`tier2_gemini_youtube_error:${msg.slice(0, 160)}`);
+  }
+
+  // Tier 2b: Timed Transcript backup only if direct YouTube URL analysis threw an error
+  if (tier2DirectFailed) {
+    try {
+      const transcript = await fetchYoutubeTimedTranscript(safeId);
+      if (transcript.length > 80) {
+        const prompt = `You are finding the exact start and end timestamps where the college syllabus topic "${topicTitle}"${subjectTitle ? ` in "${subjectTitle}"` : ''} is explained.
+Video total duration: ${durationHint}.
 Timed transcript lines ([MM:SS] text):
 ${transcript}
 
@@ -450,40 +544,51 @@ Rules:
 - If the video genuinely begins explaining the concept within the first 10 seconds, return startSeconds: 0.
 - summary: concise 1-sentence note (max 140 chars).`;
 
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
-        input: prompt,
-        generation_config: { thinking_level: 'minimal' },
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: timestampSchema,
-        },
-      });
+        const interaction = await ai.interactions.create({
+          model: MODEL_NAME,
+          input: prompt,
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: timestampSchema,
+          },
+        });
 
-      const parsed = parseModelJson<{
-        startSeconds?: number;
-        endSeconds?: number | null;
-        summary?: string;
-      }>(interaction.output_text, {});
+        const parsed = parseModelJson<{
+          startSeconds?: number;
+          endSeconds?: number | null;
+          summary?: string;
+        }>(interaction.output_text, {});
 
-      const range = sanitizeTimestampRange(parsed.startSeconds, parsed.endSeconds, durationSeconds);
-      if (range.startSeconds > 0 || range.endSeconds !== null) {
-        return {
-          startSeconds: range.startSeconds,
-          endSeconds: range.endSeconds,
-          timestampSource: 'transcript',
-          timestampSummary: parsed.summary ? String(parsed.summary).trim().slice(0, 180) : undefined,
-        };
+        const range = sanitizeTimestampRange(parsed.startSeconds, parsed.endSeconds, durationSeconds);
+        if (range.startSeconds > 0 || range.endSeconds !== null) {
+          return logAndReturn({
+            startSeconds: range.startSeconds,
+            endSeconds: range.endSeconds,
+            timestampSource: 'transcript',
+            timestampSummary: parsed.summary ? String(parsed.summary).trim().slice(0, 180) : undefined,
+            debugReason: 'tier2b_timed_transcript_matched',
+          });
+        }
+        reasons.push('tier2b_transcript_returned_full_range');
+      } else {
+        reasons.push('tier2b_transcript_unavailable');
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      reasons.push(`tier2b_transcript_error:${msg.slice(0, 140)}`);
     }
-  } catch {
-    // Proceed silently to Tier 3
   }
 
   // Tier 3: Safe full-lecture fallback
-  return safeFallback;
+  return logAndReturn({
+    startSeconds: 0,
+    endSeconds: null,
+    timestampSource: 'full',
+    debugReason: reasons.join(' | ') || 'no_skip_range_found',
+  });
 }
 
 interface YoutubeRawSearchItem {
@@ -510,6 +615,9 @@ interface YoutubeRawVideoItem {
     channelTitle?: string;
     description?: string;
     publishedAt?: string;
+    defaultAudioLanguage?: string;
+    defaultLanguage?: string;
+    tags?: string[];
     thumbnails?: {
       high?: { url?: string };
       medium?: { url?: string };
@@ -520,20 +628,36 @@ interface YoutubeRawVideoItem {
 
 interface VideoCandidateWithDescription extends VideoCandidate {
   fullDescription: string;
+  tags: string[];
+}
+
+interface YoutubeLanguageFetchResult {
+  candidates: VideoCandidateWithDescription[];
+  englishFallbackCandidates: VideoCandidateWithDescription[];
+  hardRejectedCount: number;
 }
 
 async function fetchYoutubeCandidates(
   topic: string,
-  language: string,
+  preferredLanguages: string[],
+  studyMode: StudyMode,
   youtubeKey: string
-): Promise<VideoCandidateWithDescription[]> {
-  const query = `${topic} lecture tutorial ${language}`.trim();
+): Promise<YoutubeLanguageFetchResult> {
+  const normalizedLangs = normalizePreferredLanguages(preferredLanguages);
+  const primaryLanguage = normalizedLangs[0] || 'English';
+  const primaryCode = getLanguageIsoCode(primaryLanguage);
+  const allowedCodes = new Set(normalizedLangs.map(getLanguageIsoCode));
+  const query = buildLanguageSearchQuery(topic, primaryLanguage, studyMode);
+
   const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
   searchUrl.searchParams.set('part', 'snippet');
   searchUrl.searchParams.set('type', 'video');
-  searchUrl.searchParams.set('maxResults', '12');
+  searchUrl.searchParams.set('maxResults', '15');
   searchUrl.searchParams.set('safeSearch', 'strict');
-  searchUrl.searchParams.set('relevanceLanguage', language.toLowerCase().slice(0, 2) || 'en');
+  searchUrl.searchParams.set('relevanceLanguage', primaryCode);
+  if (isIndianRegionalLanguage(primaryCode) || normalizedLangs.some((l) => isIndianRegionalLanguage(l))) {
+    searchUrl.searchParams.set('regionCode', 'IN');
+  }
   searchUrl.searchParams.set('q', query);
   searchUrl.searchParams.set('key', youtubeKey);
 
@@ -547,10 +671,13 @@ async function fetchYoutubeCandidates(
     .map((item) => sanitizeYoutubeVideoId(item.id?.videoId || ''))
     .filter(Boolean);
 
-  if (videoIds.length === 0) return [];
+  if (videoIds.length === 0) {
+    return { candidates: [], englishFallbackCandidates: [], hardRejectedCount: 0 };
+  }
 
+  // Batched videos.list call (0 extra quota) inspecting snippet.defaultAudioLanguage & defaultLanguage
   const videosUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
-  videosUrl.searchParams.set('part', 'contentDetails,statistics,snippet');
+  videosUrl.searchParams.set('part', 'snippet,contentDetails,statistics');
   videosUrl.searchParams.set('id', videoIds.join(','));
   videosUrl.searchParams.set('key', youtubeKey);
 
@@ -561,37 +688,81 @@ async function fetchYoutubeCandidates(
   }
   const videosData = (await videosRes.json()) as { items?: YoutubeRawVideoItem[] };
 
-  return (videosData.items || [])
-    .map((item): VideoCandidateWithDescription | null => {
-      const videoId = sanitizeYoutubeVideoId(item.id || '');
-      if (!videoId) return null;
-      const durationSeconds = parseIsoDuration(item.contentDetails?.duration || '');
-      const fullDescription = String(item.snippet?.description || '');
-      const thumbnailUrl =
-        item.snippet?.thumbnails?.high?.url ||
-        item.snippet?.thumbnails?.medium?.url ||
-        item.snippet?.thumbnails?.default?.url ||
-        `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-      return {
-        videoId,
-        title: (item.snippet?.title || 'Untitled Lecture').slice(0, 180),
-        channelTitle: (item.snippet?.channelTitle || 'YouTube Educator').slice(0, 100),
-        thumbnailUrl,
-        durationSeconds,
-        durationFormatted: formatDuration(durationSeconds),
-        viewCount: Number(item.statistics?.viewCount || 0) || 0,
-        descriptionSnippet: fullDescription.slice(0, 280),
-        publishedAt: item.snippet?.publishedAt,
-        fullDescription,
-      };
-    })
-    .filter((item): item is VideoCandidateWithDescription => item !== null && item.durationSeconds >= 30);
+  const candidates: VideoCandidateWithDescription[] = [];
+  const englishFallbackCandidates: VideoCandidateWithDescription[] = [];
+  let hardRejectedCount = 0;
+
+  for (const item of videosData.items || []) {
+    const videoId = sanitizeYoutubeVideoId(item.id || '');
+    if (!videoId) continue;
+    const durationSeconds = parseIsoDuration(item.contentDetails?.duration || '');
+    if (durationSeconds < 30) continue;
+
+    const fullDescription = String(item.snippet?.description || '');
+    const defaultAudioLanguage = normalizeLanguageCode(item.snippet?.defaultAudioLanguage) || undefined;
+    const defaultLanguage = normalizeLanguageCode(item.snippet?.defaultLanguage) || undefined;
+    const tags = Array.isArray(item.snippet?.tags)
+      ? item.snippet!.tags!.map((t) => String(t).slice(0, 40)).slice(0, 12)
+      : [];
+    const thumbnailUrl =
+      item.snippet?.thumbnails?.high?.url ||
+      item.snippet?.thumbnails?.medium?.url ||
+      item.snippet?.thumbnails?.default?.url ||
+      `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+    const candidate: VideoCandidateWithDescription = {
+      videoId,
+      title: (item.snippet?.title || 'Untitled Lecture').slice(0, 180),
+      channelTitle: (item.snippet?.channelTitle || 'YouTube Educator').slice(0, 100),
+      thumbnailUrl,
+      durationSeconds,
+      durationFormatted: formatDuration(durationSeconds),
+      viewCount: Number(item.statistics?.viewCount || 0) || 0,
+      descriptionSnippet: fullDescription.slice(0, 300),
+      publishedAt: item.snippet?.publishedAt,
+      ...(defaultAudioLanguage ? { defaultAudioLanguage } : {}),
+      ...(defaultLanguage ? { defaultLanguage } : {}),
+      fullDescription,
+      tags,
+    };
+
+    // Layer 2: Hard metadata rejection on explicit defaultAudioLanguage mismatch
+    if (shouldHardRejectByAudioLanguage(item.snippet?.defaultAudioLanguage, normalizedLangs)) {
+      hardRejectedCount += 1;
+      // Preserve verified English videos strictly in a separate fallback pool for Layer 4
+      if (defaultAudioLanguage === 'en' && !allowedCodes.has('en')) {
+        englishFallbackCandidates.push(candidate);
+      }
+      continue;
+    }
+
+    candidates.push(candidate);
+  }
+
+  console.log('[language-filter]', {
+    topic,
+    preferredLanguages: normalizedLangs,
+    query,
+    totalFetched: (videosData.items || []).length,
+    afterHardFilter: candidates.length,
+    hardRejectedCount,
+    englishFallbackPool: englishFallbackCandidates.length,
+  });
+
+  return { candidates, englishFallbackCandidates, hardRejectedCount };
 }
 
-function stripFullDescription(candidate: VideoCandidateWithDescription | null): VideoCandidate | null {
+function stripFullDescription(
+  candidate: VideoCandidateWithDescription | null,
+  languageMeta?: { detectedLanguage?: string; languageMatch?: LanguageMatchStatus }
+): VideoCandidate | null {
   if (!candidate) return null;
-  const { fullDescription: _omit, ...rest } = candidate;
-  return rest;
+  const { fullDescription: _omitDesc, tags: _omitTags, ...rest } = candidate;
+  return {
+    ...rest,
+    ...(languageMeta?.detectedLanguage ? { detectedLanguage: languageMeta.detectedLanguage } : {}),
+    ...(languageMeta?.languageMatch ? { languageMatch: languageMeta.languageMatch } : {}),
+  };
 }
 
 const app = express();
@@ -774,10 +945,20 @@ If a subject title is not visible, infer a clear academic title or use "${fallba
   }
 });
 
-// Curate a single topic using YouTube Data API v3 + Gemini clickbait filter + Short HEAD check + 3-Tier Timestamps
+// Curate a single topic using 4-layer strict language filter + Gemini verification + Short HEAD check + 3-Tier Timestamps
 app.post('/api/youtube/curate-topic', async (req: Request, res: Response) => {
   const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim().slice(0, 240) : '';
-  const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 60) : 'English';
+  const rawPreferred = Array.isArray(req.body?.preferredLanguages)
+    ? req.body.preferredLanguages.map((l: unknown) => String(l || '').trim()).filter(Boolean)
+    : [];
+  const rawLanguage = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 60) : 'English';
+  const preferredLanguages = normalizePreferredLanguages(
+    rawPreferred.length > 0 ? rawPreferred : [rawLanguage]
+  );
+  const primaryLanguage = preferredLanguages[0] || 'English';
+  const preferredCodes = new Set(preferredLanguages.map(getLanguageIsoCode));
+  const englishOnlyRequested = preferredCodes.size === 1 && preferredCodes.has('en');
+  const studyMode: StudyMode = req.body?.studyMode === 'exam' ? 'exam' : 'long-form';
   const subjectTitle = typeof req.body?.subjectTitle === 'string' ? req.body.subjectTitle.trim().slice(0, 160) : '';
 
   if (!topic) {
@@ -796,12 +977,18 @@ app.post('/api/youtube/curate-topic', async (req: Request, res: Response) => {
   }
 
   try {
-    const candidates = await fetchYoutubeCandidates(topic, language, youtubeKey);
-    if (candidates.length === 0) {
+    const { candidates, englishFallbackCandidates, hardRejectedCount } = await fetchYoutubeCandidates(
+      topic,
+      preferredLanguages,
+      studyMode,
+      youtubeKey
+    );
+
+    if (candidates.length === 0 && englishFallbackCandidates.length === 0) {
       res.status(404).json({
         ok: false,
         code: 'NO_RESULTS',
-        message: `No matching YouTube lectures found for "${topic}" (${language}).`,
+        message: `No matching YouTube lectures found for "${topic}" (${preferredLanguages.join(', ')}).`,
       });
       return;
     }
@@ -811,6 +998,9 @@ app.post('/api/youtube/curate-topic', async (req: Request, res: Response) => {
     let under5VideoId = '';
     let longFormVideoId = '';
     let backupIds: string[] = [];
+    let rejectedIds = new Set<string>();
+    let detectedLanguage = '';
+    let languageMatch: LanguageMatchStatus = 'none';
     let isDerivationHeavy = false;
     let cheatCard: CheatCard = {
       keyFormula: `Core rule for ${topic}`,
@@ -821,25 +1011,50 @@ app.post('/api/youtube/curate-topic', async (req: Request, res: Response) => {
       ],
     };
 
-    if (ai) {
-      const compactCandidates = candidates.map((c) => ({
+    const runGeminiLanguageGate = async (
+      pool: VideoCandidateWithDescription[],
+      allowEnglishFallback: boolean
+    ) => {
+      const compactCandidates = pool.map((c) => ({
         videoId: c.videoId,
         title: c.title,
         channelTitle: c.channelTitle,
         durationSeconds: c.durationSeconds,
         viewCount: c.viewCount,
-        descriptionSnippet: c.descriptionSnippet.slice(0, 140),
+        defaultAudioLanguage: c.defaultAudioLanguage || null,
+        defaultLanguage: c.defaultLanguage || null,
+        tags: c.tags,
+        description: c.fullDescription.slice(0, 300),
       }));
 
-      const filterPrompt = `You are curating university-level study videos for the topic "${topic}" in subject "${subjectTitle}" (preferred language: ${language}).
-Filter OUT clickbait, memes, music videos, unrelated vlogs, and spam.
-Pick the best candidate IDs from the provided list ONLY:
-- shortVideoId: best genuine educational explainer between 45 and 180 seconds (or empty string if none).
-- under5VideoId: best standard explainer <= 300 seconds (or empty string if none).
-- longFormVideoId: best in-depth conceptual lecture > 300 seconds (or best overall if none > 300s).
-- backupVideoIds: up to 2 alternate quality lecture IDs different from longFormVideoId.
-- isDerivationHeavy: true if this topic relies heavily on multi-step mathematical derivations, proofs, or matrix numericals where a short video would be misleading.
-- cheatCard: concise 60-second revision card with keyFormula (1 short formula/rule string) and intuitionPoints (array of exactly 3 crisp exam bullet points).
+      const filterPrompt = `You are a strict university lecture curator for the topic "${topic}" in subject "${subjectTitle}".
+User's preferred spoken language(s): ${JSON.stringify(preferredLanguages)} (ISO codes: ${Array.from(preferredCodes).join(', ')}).
+${englishOnlyRequested ? 'IMPORTANT: The user requested ENGLISH ONLY.' : ''}
+
+STRICT LANGUAGE VERIFICATION RULES (DO NOT VIOLATE):
+1. Determine the ACTUAL SPOKEN LANGUAGE of EVERY candidate video using:
+   - title cues (e.g., "in Telugu", "in Hindi", "Tamil", "Kannada", "Malayalam", "Marathi", "Bengali")
+   - native scripts (Devanagari, Telugu, Tamil, Kannada, Malayalam, Bengali)
+   - transliterated regional words (Hinglish: "kaise/kya/samjhe/bhai/hai/mein/aur", Tenglish: "ela/enti/telugu lo/ante/chesi/chudandi", Tanglish: "eppadi/enna/tamil la")
+   - channel names, description text, tags, and defaultAudioLanguage.
+2. Remember: Indian educational videos often have English titles even when taught in Hindi, Telugu, or Tamil!${englishOnlyRequested ? ' Since the user requested English ONLY, REJECT any video with Hinglish/Tenglish/Tanglish cues, native scripts, or regional-language channel names.' : ''}
+3. STRICTLY REJECT any video whose detected spoken language is NOT in ${JSON.stringify(preferredLanguages)} — even if it has much higher views or likes. Add rejected video IDs to rejectedVideoIds.
+4. Also filter OUT clickbait, memes, music videos, unrelated vlogs, and spam.
+5. ${
+        allowEnglishFallback
+          ? `Only if ZERO candidates strictly match ${JSON.stringify(preferredLanguages)}, you may choose a verified English educational lecture and set languageMatch to "english_fallback" and detectedLanguage to "English".`
+          : `If ZERO candidates strictly match ${JSON.stringify(preferredLanguages)}, return empty strings for shortVideoId, under5VideoId, longFormVideoId, empty backupVideoIds, and set languageMatch to "none".`
+      }
+6. Return:
+   - shortVideoId: best verified matching educational explainer 45–180s (or "").
+   - under5VideoId: best verified matching explainer <= 300s (or "").
+   - longFormVideoId: best verified matching in-depth lecture > 300s (or best matching overall, or "").
+   - backupVideoIds: up to 2 OTHER verified matching lecture IDs (different from longFormVideoId) strictly in ${JSON.stringify(preferredLanguages)}.
+   - rejectedVideoIds: all video IDs rejected for wrong spoken language or non-educational content.
+   - detectedLanguage: actual spoken language name of the chosen primary video (e.g., "Telugu", "English", "Hindi", or "Unknown").
+   - languageMatch: "exact" if spoken language is in ${JSON.stringify(preferredLanguages)}, "english_fallback" if falling back to verified English, else "none".
+   - isDerivationHeavy: true if topic relies heavily on multi-step mathematical derivations/proofs/numericals.
+   - cheatCard: { keyFormula, intuitionPoints (exactly 3 crisp exam bullet points) }.
 
 CANDIDATES:
 ${JSON.stringify(compactCandidates)}`;
@@ -851,6 +1066,9 @@ ${JSON.stringify(compactCandidates)}`;
           under5VideoId: { type: 'string' },
           longFormVideoId: { type: 'string' },
           backupVideoIds: { type: 'array', items: { type: 'string' } },
+          rejectedVideoIds: { type: 'array', items: { type: 'string' } },
+          detectedLanguage: { type: 'string' },
+          languageMatch: { type: 'string', enum: ['exact', 'english_fallback', 'none'] },
           isDerivationHeavy: { type: 'boolean' },
           cheatCard: {
             type: 'object',
@@ -861,10 +1079,20 @@ ${JSON.stringify(compactCandidates)}`;
             required: ['keyFormula', 'intuitionPoints'],
           },
         },
-        required: ['shortVideoId', 'under5VideoId', 'longFormVideoId', 'backupVideoIds', 'isDerivationHeavy', 'cheatCard'],
+        required: [
+          'shortVideoId',
+          'under5VideoId',
+          'longFormVideoId',
+          'backupVideoIds',
+          'rejectedVideoIds',
+          'detectedLanguage',
+          'languageMatch',
+          'isDerivationHeavy',
+          'cheatCard',
+        ],
       };
 
-      const interaction = await ai.interactions.create({
+      const interaction = await ai!.interactions.create({
         model: MODEL_NAME,
         input: filterPrompt,
         generation_config: { thinking_level: 'minimal' },
@@ -876,26 +1104,35 @@ ${JSON.stringify(compactCandidates)}`;
         },
       });
 
-      const decision = parseModelJson<{
-        shortVideoId: string;
-        under5VideoId: string;
-        longFormVideoId: string;
-        backupVideoIds: string[];
-        isDerivationHeavy: boolean;
-        cheatCard: CheatCard;
-      }>(interaction.output_text, {
-        shortVideoId: '',
-        under5VideoId: '',
-        longFormVideoId: '',
-        backupVideoIds: [],
-        isDerivationHeavy: false,
-        cheatCard,
-      });
+      return parseModelJson<{
+        shortVideoId?: string;
+        under5VideoId?: string;
+        longFormVideoId?: string;
+        backupVideoIds?: string[];
+        rejectedVideoIds?: string[];
+        detectedLanguage?: string;
+        languageMatch?: LanguageMatchStatus;
+        isDerivationHeavy?: boolean;
+        cheatCard?: CheatCard;
+      }>(interaction.output_text, {});
+    };
 
+    let activePool = candidates;
+
+    if (ai && candidates.length > 0) {
+      const decision = await runGeminiLanguageGate(candidates, !englishOnlyRequested);
       shortVideoId = decision.shortVideoId || '';
       under5VideoId = decision.under5VideoId || '';
       longFormVideoId = decision.longFormVideoId || '';
       backupIds = Array.isArray(decision.backupVideoIds) ? decision.backupVideoIds.slice(0, 2) : [];
+      rejectedIds = new Set(Array.isArray(decision.rejectedVideoIds) ? decision.rejectedVideoIds : []);
+      detectedLanguage = typeof decision.detectedLanguage === 'string' ? decision.detectedLanguage.trim().slice(0, 60) : '';
+      languageMatch =
+        decision.languageMatch === 'exact' ||
+        decision.languageMatch === 'english_fallback' ||
+        decision.languageMatch === 'none'
+          ? decision.languageMatch
+          : 'none';
       isDerivationHeavy = Boolean(decision.isDerivationHeavy);
       if (decision.cheatCard?.keyFormula && Array.isArray(decision.cheatCard.intuitionPoints)) {
         cheatCard = {
@@ -905,40 +1142,94 @@ ${JSON.stringify(compactCandidates)}`;
       }
     }
 
-    const byId = new Map(candidates.map((c) => [c.videoId, c]));
+    // Layer 4: If zero regional candidates matched strictly, try the verified English fallback pool (0 extra quota)
+    if (
+      languageMatch === 'none' &&
+      !englishOnlyRequested &&
+      englishFallbackCandidates.length > 0
+    ) {
+      activePool = englishFallbackCandidates;
+      rejectedIds = new Set();
+      if (ai) {
+        const fbDecision = await runGeminiLanguageGate(englishFallbackCandidates, true);
+        shortVideoId = fbDecision.shortVideoId || '';
+        under5VideoId = fbDecision.under5VideoId || '';
+        longFormVideoId = fbDecision.longFormVideoId || '';
+        backupIds = Array.isArray(fbDecision.backupVideoIds) ? fbDecision.backupVideoIds.slice(0, 2) : [];
+        rejectedIds = new Set(Array.isArray(fbDecision.rejectedVideoIds) ? fbDecision.rejectedVideoIds : []);
+        detectedLanguage = 'English';
+        languageMatch = longFormVideoId || under5VideoId || shortVideoId ? 'english_fallback' : 'none';
+        if (fbDecision.cheatCard?.keyFormula && Array.isArray(fbDecision.cheatCard.intuitionPoints)) {
+          cheatCard = {
+            keyFormula: fbDecision.cheatCard.keyFormula.slice(0, 180),
+            intuitionPoints: fbDecision.cheatCard.intuitionPoints.slice(0, 3).map((p) => String(p).slice(0, 220)),
+          };
+        }
+      } else {
+        const bestEn = [...englishFallbackCandidates].sort((a, b) => b.durationSeconds - a.durationSeconds)[0];
+        longFormVideoId = bestEn?.videoId || '';
+        detectedLanguage = 'English';
+        languageMatch = bestEn ? 'english_fallback' : 'none';
+      }
+    } else if (!ai && candidates.length > 0) {
+      // No Gemini key available: only trust candidates whose defaultAudioLanguage matches explicitly
+      const strictOnly = candidates.filter((c) => !c.defaultAudioLanguage || preferredCodes.has(c.defaultAudioLanguage));
+      activePool = strictOnly;
+      languageMatch = strictOnly.length > 0 ? 'exact' : 'none';
+      detectedLanguage = primaryLanguage;
+    }
 
-    let shortVideoWithDesc: VideoCandidateWithDescription | null =
-      byId.get(shortVideoId) || candidates.find((c) => c.durationSeconds >= 45 && c.durationSeconds <= 180) || null;
-    if (shortVideoWithDesc && shortVideoWithDesc.durationSeconds >= 45 && shortVideoWithDesc.durationSeconds <= 180) {
-      const verified = await verifyYoutubeShortHead(shortVideoWithDesc.videoId);
-      if (verified) {
-        shortVideoWithDesc = { ...shortVideoWithDesc, isVerifiedShort: true };
+    const byId = new Map(activePool.map((c) => [c.videoId, c]));
+    const allowedPool = activePool.filter((c) => !rejectedIds.has(c.videoId));
+
+    const effectiveLangMeta: { detectedLanguage?: string; languageMatch?: LanguageMatchStatus } = {
+      ...(detectedLanguage ? { detectedLanguage } : {}),
+      languageMatch,
+    };
+
+    let shortVideoWithDesc: VideoCandidateWithDescription | null = null;
+    let under5WithDesc: VideoCandidateWithDescription | null = null;
+    let longFormWithDesc: VideoCandidateWithDescription | null = null;
+    let backupWithDesc: VideoCandidateWithDescription[] = [];
+
+    if (languageMatch !== 'none') {
+      shortVideoWithDesc =
+        (shortVideoId && !rejectedIds.has(shortVideoId) ? byId.get(shortVideoId) : undefined) ||
+        null;
+      if (shortVideoWithDesc && shortVideoWithDesc.durationSeconds >= 45 && shortVideoWithDesc.durationSeconds <= 180) {
+        const verified = await verifyYoutubeShortHead(shortVideoWithDesc.videoId);
+        shortVideoWithDesc = verified ? { ...shortVideoWithDesc, isVerifiedShort: true } : null;
       } else {
         shortVideoWithDesc = null;
       }
-    } else {
-      shortVideoWithDesc = null;
-    }
 
-    const under5WithDesc =
-      byId.get(under5VideoId) || candidates.find((c) => c.durationSeconds > 0 && c.durationSeconds <= 300) || null;
+      under5WithDesc =
+        (under5VideoId && !rejectedIds.has(under5VideoId) ? byId.get(under5VideoId) : undefined) ||
+        null;
 
-    const longFormWithDesc =
-      byId.get(longFormVideoId) ||
-      [...candidates].sort((a, b) => b.durationSeconds - a.durationSeconds)[0] ||
-      candidates[0] ||
-      null;
+      longFormWithDesc =
+        (longFormVideoId && !rejectedIds.has(longFormVideoId) ? byId.get(longFormVideoId) : undefined) ||
+        (!ai ? [...allowedPool].sort((a, b) => b.durationSeconds - a.durationSeconds)[0] : undefined) ||
+        null;
 
-    const backupWithDesc = backupIds
-      .map((id) => byId.get(id))
-      .filter((v): v is VideoCandidateWithDescription => Boolean(v) && v?.videoId !== longFormWithDesc?.videoId)
-      .slice(0, 2);
+      // Only fill backups from candidates Gemini explicitly picked or passed strict metadata match
+      backupWithDesc = backupIds
+        .filter((id) => !rejectedIds.has(id))
+        .map((id) => byId.get(id))
+        .filter((v): v is VideoCandidateWithDescription => Boolean(v) && v?.videoId !== longFormWithDesc?.videoId)
+        .slice(0, 2);
 
-    if (backupWithDesc.length < 2) {
-      for (const c of candidates) {
-        if (c.videoId !== longFormWithDesc?.videoId && !backupWithDesc.some((b) => b.videoId === c.videoId)) {
-          backupWithDesc.push(c);
-          if (backupWithDesc.length >= 2) break;
+      if (backupWithDesc.length < 2 && languageMatch === 'exact') {
+        for (const c of allowedPool) {
+          if (
+            c.defaultAudioLanguage &&
+            preferredCodes.has(c.defaultAudioLanguage) &&
+            c.videoId !== longFormWithDesc?.videoId &&
+            !backupWithDesc.some((b) => b.videoId === c.videoId)
+          ) {
+            backupWithDesc.push(c);
+            if (backupWithDesc.length >= 2) break;
+          }
         }
       }
     }
@@ -954,23 +1245,40 @@ ${JSON.stringify(compactCandidates)}`;
           topic,
           subjectTitle
         )
-      : { startSeconds: 0, endSeconds: null, timestampSource: 'full' as const };
+      : { startSeconds: 0, endSeconds: null, timestampSource: 'full' as const, debugReason: 'no_matching_language_video' };
 
-    const cacheKey = buildTopicCacheKey(topic, language);
+    const cacheKey = buildTopicCacheKey(topic, preferredLanguages);
+
+    console.log('[language-gate-result]', {
+      topic,
+      cacheKey,
+      preferredLanguages,
+      languageMatch,
+      detectedLanguage,
+      hardRejectedCount,
+      geminiRejectedCount: rejectedIds.size,
+      selectedLongForm: longFormWithDesc?.videoId || null,
+      backupCount: backupWithDesc.length,
+    });
 
     res.json({
       ok: true,
       entry: {
         cacheKey,
         normalizedTopic: normalizeText(topic),
-        language,
+        language: primaryLanguage,
+        preferredLanguages,
+        detectedLanguage: detectedLanguage || primaryLanguage,
+        languageMatch,
         displayTopic: topic,
         isDerivationHeavy,
-        shortVideo: stripFullDescription(shortVideoWithDesc),
+        shortVideo: stripFullDescription(shortVideoWithDesc, effectiveLangMeta),
         under5MinVideo:
-          under5WithDesc && under5WithDesc.durationSeconds <= 300 ? stripFullDescription(under5WithDesc) : null,
-        longFormVideo: stripFullDescription(longFormWithDesc),
-        backupVideos: backupWithDesc.map((v) => stripFullDescription(v)!).filter(Boolean),
+          under5WithDesc && under5WithDesc.durationSeconds <= 300
+            ? stripFullDescription(under5WithDesc, effectiveLangMeta)
+            : null,
+        longFormVideo: stripFullDescription(longFormWithDesc, effectiveLangMeta),
+        backupVideos: backupWithDesc.map((v) => stripFullDescription(v, effectiveLangMeta)!).filter(Boolean),
         cheatCard,
         startSeconds: timestampInfo.startSeconds,
         endSeconds: timestampInfo.endSeconds,
@@ -979,6 +1287,7 @@ ${JSON.stringify(compactCandidates)}`;
         source: 'youtube',
         updatedAtMs: Date.now(),
       },
+      debugReason: timestampInfo.debugReason,
     });
   } catch (error) {
     const formatted = formatUpstreamError(error, 'YouTube');
@@ -992,14 +1301,22 @@ app.post('/api/youtube/timestamps', async (req: Request, res: Response) => {
   const topicTitle = typeof req.body?.topicTitle === 'string' ? req.body.topicTitle.trim().slice(0, 240) : '';
   const subjectTitle = typeof req.body?.subjectTitle === 'string' ? req.body.subjectTitle.trim().slice(0, 160) : '';
   const fallbackDuration = Math.max(0, Math.floor(Number(req.body?.durationSeconds) || 0));
+  const cachedTimestampSource =
+    typeof req.body?.cachedTimestampSource === 'string' ? req.body.cachedTimestampSource.trim() : '';
 
   if (!videoId || !topicTitle) {
     res.status(400).json({
       ok: false,
       code: 'INVALID_REQUEST',
       message: 'Valid videoId and topicTitle are required.',
+      debugReason: 'invalid_video_id_or_topic_title',
     });
     return;
+  }
+
+  const initialNotes: string[] = [];
+  if (!cachedTimestampSource) {
+    initialNotes.push('cache_missing_timestamp_source');
   }
 
   let fullDescription = '';
@@ -1020,16 +1337,36 @@ app.post('/api/youtube/timestamps', async (req: Request, res: Response) => {
           fullDescription = String(first.snippet?.description || '');
           const parsedDur = parseIsoDuration(first.contentDetails?.duration || '');
           if (parsedDur > 0) durationSeconds = parsedDur;
+        } else {
+          initialNotes.push('youtube_videos_list_empty');
         }
+      } else {
+        initialNotes.push(`youtube_videos_list_http_${vidRes.status}`);
       }
-    } catch {
-      // Fall through safely to Tier 2 transcript / Tier 3 full
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      initialNotes.push(`youtube_videos_list_error:${msg.slice(0, 120)}`);
     }
+  } else {
+    initialNotes.push('youtube_api_key_missing');
   }
 
   const ai = getGeminiClient();
-  const timestamps = await resolveTopicTimestamps(ai, videoId, fullDescription, durationSeconds, topicTitle, subjectTitle);
-  res.json({ ok: true, timestamps });
+  const timestamps = await resolveTopicTimestamps(
+    ai,
+    videoId,
+    fullDescription,
+    durationSeconds,
+    topicTitle,
+    subjectTitle,
+    initialNotes
+  );
+  res.json({
+    ok: true,
+    timestampSource: timestamps.timestampSource,
+    debugReason: timestamps.debugReason,
+    timestamps,
+  });
 });
 
 // Generate on-demand AI revision aids (flashcards, summary, mindmap, flowchart)

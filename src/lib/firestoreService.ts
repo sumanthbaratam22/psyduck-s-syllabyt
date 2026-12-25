@@ -17,6 +17,7 @@ import { db, handleFirestoreError, OperationType } from './firebase';
 import type {
   FlashcardItem,
   FlowchartDiagram,
+  LanguageMatchStatus,
   MindMapDiagram,
   MindMapNode,
   PlaylistRecord,
@@ -31,7 +32,13 @@ import type {
   VideoTimestampInfo,
   VideoVoteAggregate,
 } from '../types';
-import { buildSyllabusCacheKey, buildTopicCacheKey, makeTopicId, normalizeText } from '../utils/studyLogic';
+import {
+  buildSyllabusCacheKey,
+  buildTopicCacheKey,
+  makeTopicId,
+  normalizePreferredLanguages,
+  normalizeText,
+} from '../utils/studyLogic';
 
 export async function fetchUserProfile(uid: string): Promise<UserProfile | null> {
   const path = `users/${uid}`;
@@ -139,6 +146,11 @@ export async function lookupTopicCache(cacheKey: string): Promise<TopicCacheEntr
         ? { timestampSource: data.timestampSource as TimestampSource }
         : {}),
       ...(typeof data.timestampSummary === 'string' ? { timestampSummary: data.timestampSummary } : {}),
+      ...(Array.isArray(data.preferredLanguages) ? { preferredLanguages: data.preferredLanguages } : {}),
+      ...(typeof data.detectedLanguage === 'string' ? { detectedLanguage: data.detectedLanguage } : {}),
+      ...(typeof data.languageMatch === 'string'
+        ? { languageMatch: data.languageMatch as LanguageMatchStatus }
+        : {}),
       source: 'cache',
       updatedAtMs: data.updatedAt?.toMillis?.() ?? Date.now(),
     };
@@ -173,6 +185,11 @@ export async function saveTopicCacheEntry(entry: TopicCacheEntry, uid: string): 
       endSeconds: endSecs,
       timestampSource: entry.timestampSource || 'full',
       ...(entry.timestampSummary ? { timestampSummary: entry.timestampSummary.slice(0, 200) } : {}),
+      ...(entry.preferredLanguages?.length
+        ? { preferredLanguages: normalizePreferredLanguages(entry.preferredLanguages).slice(0, 6) }
+        : {}),
+      ...(entry.detectedLanguage ? { detectedLanguage: entry.detectedLanguage.slice(0, 60) } : {}),
+      ...(entry.languageMatch ? { languageMatch: entry.languageMatch } : {}),
       source: entry.source,
       createdBy: uid,
       createdAt: serverTimestamp(),
@@ -556,5 +573,31 @@ export async function saveRevisionCacheField(
     }
   } catch (err) {
     console.warn('Revision cache write skipped:', normalizeText(cacheKey), err instanceof Error ? err.message : err);
+  }
+}
+
+export async function reportWrongLanguageFlag(
+  cacheKey: string,
+  videoId: string,
+  uid: string,
+  preferredLanguages: string[],
+  detectedLanguage?: string
+): Promise<void> {
+  const safeCache = cacheKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const safeVideo = videoId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 28);
+  const flagId = `${safeCache}_${safeVideo}_${safeUid}`.slice(0, 128);
+  const path = `languageFlags/${flagId}`;
+  try {
+    await setDoc(doc(db, 'languageFlags', flagId), {
+      cacheKey: cacheKey.slice(0, 128),
+      videoId: videoId.slice(0, 40),
+      reportedBy: uid,
+      preferredLanguages: normalizePreferredLanguages(preferredLanguages).slice(0, 6),
+      ...(detectedLanguage ? { detectedLanguage: detectedLanguage.slice(0, 60) } : {}),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
   }
 }

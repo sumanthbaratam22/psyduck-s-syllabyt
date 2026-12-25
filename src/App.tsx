@@ -19,6 +19,7 @@ import {
   fetchVideoStatsWithUserVote,
   lookupSyllabusCache,
   lookupTopicCache,
+  reportWrongLanguageFlag,
   saveSyllabusCache,
   saveTopicCacheEntry,
   saveUserProfile,
@@ -90,6 +91,7 @@ export default function App() {
     isNew: boolean;
   } | null>(null);
   const [votesByVideoId, setVotesByVideoId] = useState<Record<string, VideoVoteAggregate>>({});
+  const [flaggedVideoIdsByTopic, setFlaggedVideoIdsByTopic] = useState<Record<string, string[]>>({});
   const [resolvingTimestamps, setResolvingTimestamps] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -218,7 +220,8 @@ export default function App() {
       return;
     }
 
-    const playback = resolveTopicPlayback(activeTopic, studyMode, votesByVideoId, forceLongForm);
+    const excluded = flaggedVideoIdsByTopic[activeTopic.topicId] || [];
+    const playback = resolveTopicPlayback(activeTopic, studyMode, votesByVideoId, forceLongForm, excluded);
     const shouldResolve =
       playback.activeTier === 'long-form' &&
       Boolean(activeTopic.longFormVideo) &&
@@ -281,6 +284,7 @@ export default function App() {
             topicTitle: targetTitle,
             subjectTitle: targetSubject,
             durationSeconds: targetVideo.durationSeconds,
+            cachedTimestampSource: activeTopic.timestampSource || '',
           }),
         });
         if (!res.ok || cancelled) return;
@@ -296,6 +300,15 @@ export default function App() {
             ? { timestampSummary: String(data.timestamps.timestampSummary) }
             : {}),
         };
+
+        console.info('[timestamps]', {
+          videoId: targetVideo.videoId,
+          topicTitle: targetTitle,
+          timestampSource: info.timestampSource,
+          startSeconds: info.startSeconds,
+          endSeconds: info.endSeconds,
+          debugReason: data.debugReason || data.timestamps?.debugReason,
+        });
 
         applyTimestampsLocally(info);
         if (user) {
@@ -370,7 +383,8 @@ export default function App() {
     }
 
     const total = flatItems.length;
-    const syllabusHash = buildSyllabusCacheKey(syllabus, language);
+    const preferredLanguages = [language];
+    const syllabusHash = buildSyllabusCacheKey(syllabus, preferredLanguages);
     let cacheHitCount = 0;
 
     if (user) {
@@ -383,7 +397,7 @@ export default function App() {
 
     for (let i = 0; i < flatItems.length; i += 1) {
       const item = flatItems[i];
-      const cacheKey = buildTopicCacheKey(item.title, language);
+      const cacheKey = buildTopicCacheKey(item.title, preferredLanguages);
       topicCacheKeys.push(cacheKey);
       onProgress(`Checking cache for "${item.title}"...`, i, total);
 
@@ -393,6 +407,49 @@ export default function App() {
         entry = await lookupTopicCache(cacheKey);
         if (entry) {
           cacheHitCount += 1;
+          // Re-run timestamp extraction if cached entry is stale / missing timestampSource
+          if (!entry.timestampSource && entry.longFormVideo) {
+            try {
+              onProgress(`Finding concept timestamp for "${item.title}"...`, i, total);
+              const tsRes = await fetch('/api/youtube/timestamps', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  videoId: entry.longFormVideo.videoId,
+                  topicTitle: item.title,
+                  subjectTitle: syllabus.subjectTitle,
+                  durationSeconds: entry.longFormVideo.durationSeconds,
+                  cachedTimestampSource: '',
+                }),
+              });
+              if (tsRes.ok) {
+                const tsData = await tsRes.json();
+                if (tsData?.timestamps) {
+                  const info: VideoTimestampInfo = {
+                    startSeconds: Number(tsData.timestamps.startSeconds || 0),
+                    endSeconds:
+                      typeof tsData.timestamps.endSeconds === 'number'
+                        ? tsData.timestamps.endSeconds
+                        : null,
+                    timestampSource: tsData.timestamps.timestampSource || 'full',
+                    ...(tsData.timestamps.timestampSummary
+                      ? { timestampSummary: String(tsData.timestamps.timestampSummary) }
+                      : {}),
+                  };
+                  entry = {
+                    ...entry,
+                    startSeconds: info.startSeconds,
+                    endSeconds: info.endSeconds,
+                    timestampSource: info.timestampSource,
+                    ...(info.timestampSummary ? { timestampSummary: info.timestampSummary } : {}),
+                  };
+                  await updateTopicCacheTimestamps(entry.cacheKey, info);
+                }
+              }
+            } catch {
+              // Non-blocking fallback: continue with cached video
+            }
+          }
         }
       }
 
@@ -428,6 +485,8 @@ export default function App() {
             body: JSON.stringify({
               topic: item.title,
               language,
+              preferredLanguages,
+              studyMode: mode,
               subjectTitle: syllabus.subjectTitle,
             }),
           });
@@ -473,6 +532,9 @@ export default function App() {
         title: item.title,
         cacheKey: entry.cacheKey,
         language,
+        preferredLanguages: entry.preferredLanguages || preferredLanguages,
+        ...(entry.detectedLanguage ? { detectedLanguage: entry.detectedLanguage } : {}),
+        ...(entry.languageMatch ? { languageMatch: entry.languageMatch } : {}),
         isDerivationHeavy: entry.isDerivationHeavy,
         shortVideo: entry.shortVideo,
         under5MinVideo: entry.under5MinVideo,
@@ -582,6 +644,44 @@ export default function App() {
       notify('success', updated.userVote ? 'Thanks for rating this lecture!' : 'Vote removed.');
     } catch {
       notify('error', 'Could not record your vote right now.');
+    }
+  };
+
+  const handleReportWrongLanguage = async (videoId: string, detectedLanguage?: string) => {
+    if (!activeTopic) return;
+    const prevExcluded = flaggedVideoIdsByTopic[activeTopic.topicId] || [];
+    const nextExcluded = prevExcluded.includes(videoId) ? prevExcluded : [...prevExcluded, videoId];
+    setFlaggedVideoIdsByTopic((prev) => ({
+      ...prev,
+      [activeTopic.topicId]: nextExcluded,
+    }));
+
+    const nextPlayback = resolveTopicPlayback(
+      activeTopic,
+      studyMode,
+      votesByVideoId,
+      forceLongForm,
+      nextExcluded
+    );
+
+    if (nextPlayback.video) {
+      notify('info', 'Flagged wrong language. Switched to the next backup video.');
+    } else {
+      notify('info', 'Flagged wrong language. No more cached backup videos for this topic.');
+    }
+
+    if (user) {
+      try {
+        await reportWrongLanguageFlag(
+          activeTopic.cacheKey,
+          videoId,
+          user.uid,
+          activeTopic.preferredLanguages || [activeTopic.language],
+          detectedLanguage
+        );
+      } catch {
+        notify('error', 'Switched backup locally, but could not save the language report.');
+      }
     }
   };
 
@@ -698,8 +798,9 @@ export default function App() {
     );
   }
 
+  const activeExcludedVideoIds = activeTopic ? flaggedVideoIdsByTopic[activeTopic.topicId] || [] : [];
   const activePlayback = activeTopic
-    ? resolveTopicPlayback(activeTopic, studyMode, votesByVideoId, forceLongForm)
+    ? resolveTopicPlayback(activeTopic, studyMode, votesByVideoId, forceLongForm, activeExcludedVideoIds)
     : null;
 
   return (
@@ -778,6 +879,8 @@ export default function App() {
               playlists={playlists}
               activePlaylist={activePlaylist}
               activeTopicId={activeTopic?.topicId || ''}
+              studyMode={studyMode}
+              votesByVideoId={votesByVideoId}
               onSelectPlaylist={(id) => {
                 setActivePlaylistId(id);
                 const found = playlists.find((p) => p.id === id);
@@ -839,6 +942,8 @@ export default function App() {
                   playlists={playlists}
                   activePlaylist={activePlaylist}
                   activeTopicId={activeTopic?.topicId || ''}
+                  studyMode={studyMode}
+                  votesByVideoId={votesByVideoId}
                   onSelectPlaylist={(id) => {
                     setActivePlaylistId(id);
                     const found = playlists.find((p) => p.id === id);
@@ -884,6 +989,7 @@ export default function App() {
                 hasNextTopic={Boolean(activePlaylist && activeTopicIndex >= 0 && activeTopicIndex < activePlaylist.topics.length - 1)}
                 resolvingTimestamps={resolvingTimestamps}
                 votesByVideoId={votesByVideoId}
+                excludedVideoIds={activeExcludedVideoIds}
                 onChangeMode={(m) => void handleChangeMode(m)}
                 onForceLongForm={setForceLongForm}
                 onToggleComplete={() => {
@@ -896,6 +1002,7 @@ export default function App() {
                   }
                 }}
                 onVote={(vid, v) => void handleVote(vid, v)}
+                onReportWrongLanguage={(vid, lang) => void handleReportWrongLanguage(vid, lang)}
                 onPinTopicStart={handlePinTopicStart}
                 onOpenCreate={() => setShowCreateModal(true)}
               />

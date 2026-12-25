@@ -25,6 +25,7 @@ import {
   submitCommunityVote,
   updatePlaylistMode,
   updatePlaylistProgress,
+  updateTopicCacheTimestamps,
 } from './lib/firestoreService';
 import {
   buildSyllabusCacheKey,
@@ -42,6 +43,7 @@ import type {
   ToastMessage,
   TopicCacheEntry,
   UserProfile,
+  VideoTimestampInfo,
   VideoVoteAggregate,
 } from './types';
 import { AuthView } from './components/AuthView';
@@ -88,6 +90,7 @@ export default function App() {
     isNew: boolean;
   } | null>(null);
   const [votesByVideoId, setVotesByVideoId] = useState<Record<string, VideoVoteAggregate>>({});
+  const [resolvingTimestamps, setResolvingTimestamps] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const notify = useCallback((type: ToastMessage['type'], text: string) => {
@@ -207,6 +210,117 @@ export default function App() {
       alive = false;
     };
   }, [activeTopic?.topicId, user?.uid]);
+
+  // Lazy-resolve precision timestamps for long-form lectures lacking cached timestampSource
+  useEffect(() => {
+    if (!activeTopic) {
+      setResolvingTimestamps(false);
+      return;
+    }
+
+    const playback = resolveTopicPlayback(activeTopic, studyMode, votesByVideoId, forceLongForm);
+    const shouldResolve =
+      playback.activeTier === 'long-form' &&
+      Boolean(activeTopic.longFormVideo) &&
+      !activeTopic.timestampSource;
+
+    if (!shouldResolve || !activeTopic.longFormVideo) {
+      setResolvingTimestamps(false);
+      return;
+    }
+
+    let cancelled = false;
+    const targetCacheKey = activeTopic.cacheKey;
+    const targetTopicId = activeTopic.topicId;
+    const targetVideo = activeTopic.longFormVideo;
+    const targetTitle = activeTopic.title;
+    const targetSubject = activePlaylist?.subjectTitle || '';
+
+    const applyTimestampsLocally = (info: VideoTimestampInfo) => {
+      setPlaylists((prev) =>
+        prev.map((pl) => ({
+          ...pl,
+          topics: pl.topics.map((t) =>
+            t.cacheKey === targetCacheKey || t.topicId === targetTopicId
+              ? {
+                  ...t,
+                  startSeconds: info.startSeconds,
+                  endSeconds: info.endSeconds,
+                  timestampSource: info.timestampSource,
+                  ...(info.timestampSummary ? { timestampSummary: info.timestampSummary } : {}),
+                }
+              : t
+          ),
+        }))
+      );
+    };
+
+    setResolvingTimestamps(true);
+
+    void (async () => {
+      try {
+        if (user) {
+          const cached = await lookupTopicCache(targetCacheKey);
+          if (cancelled) return;
+          if (cached?.timestampSource) {
+            applyTimestampsLocally({
+              startSeconds: cached.startSeconds ?? 0,
+              endSeconds: cached.endSeconds ?? null,
+              timestampSource: cached.timestampSource,
+              timestampSummary: cached.timestampSummary,
+            });
+            return;
+          }
+        }
+
+        const res = await fetch('/api/youtube/timestamps', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            videoId: targetVideo.videoId,
+            topicTitle: targetTitle,
+            subjectTitle: targetSubject,
+            durationSeconds: targetVideo.durationSeconds,
+          }),
+        });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (cancelled || !data?.timestamps) return;
+
+        const info: VideoTimestampInfo = {
+          startSeconds: Number(data.timestamps.startSeconds || 0),
+          endSeconds:
+            typeof data.timestamps.endSeconds === 'number' ? data.timestamps.endSeconds : null,
+          timestampSource: data.timestamps.timestampSource || 'full',
+          ...(data.timestamps.timestampSummary
+            ? { timestampSummary: String(data.timestamps.timestampSummary) }
+            : {}),
+        };
+
+        applyTimestampsLocally(info);
+        if (user) {
+          await updateTopicCacheTimestamps(targetCacheKey, info);
+        }
+      } catch {
+        // Non-blocking fallback: video continues playing from 0:00
+      } finally {
+        if (!cancelled) setResolvingTimestamps(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeTopic?.topicId,
+    activeTopic?.cacheKey,
+    activeTopic?.timestampSource,
+    activeTopic?.longFormVideo?.videoId,
+    studyMode,
+    forceLongForm,
+    activePlaylist?.subjectTitle,
+    user?.uid,
+  ]);
 
   const handleSaveProfile = async (data: {
     displayName: string;
@@ -365,6 +479,12 @@ export default function App() {
         longFormVideo: entry.longFormVideo,
         backupVideos: entry.backupVideos || [],
         cheatCard: entry.cheatCard,
+        ...(typeof entry.startSeconds === 'number' ? { startSeconds: entry.startSeconds } : {}),
+        ...(entry.endSeconds === null || typeof entry.endSeconds === 'number'
+          ? { endSeconds: entry.endSeconds }
+          : {}),
+        ...(entry.timestampSource ? { timestampSource: entry.timestampSource } : {}),
+        ...(entry.timestampSummary ? { timestampSummary: entry.timestampSummary } : {}),
         completed: false,
       });
 
@@ -463,6 +583,36 @@ export default function App() {
     } catch {
       notify('error', 'Could not record your vote right now.');
     }
+  };
+
+  const handlePinTopicStart = async (startSeconds: number) => {
+    if (!activeTopic) return;
+    if (!user) {
+      notify('info', 'Please sign in to pin a topic start time.');
+      throw new Error('Authentication required');
+    }
+    const info: VideoTimestampInfo = {
+      startSeconds,
+      endSeconds: null,
+      timestampSource: 'community',
+    };
+    await updateTopicCacheTimestamps(activeTopic.cacheKey, info);
+    setPlaylists((prev) =>
+      prev.map((pl) => ({
+        ...pl,
+        topics: pl.topics.map((t) =>
+          t.cacheKey === activeTopic.cacheKey || t.topicId === activeTopic.topicId
+            ? {
+                ...t,
+                startSeconds: info.startSeconds,
+                endSeconds: null,
+                timestampSource: 'community',
+              }
+            : t
+        ),
+      }))
+    );
+    notify('success', 'Topic start time pinned for future students.');
   };
 
   const handleDeleteActivePlaylist = async () => {
@@ -732,6 +882,7 @@ export default function App() {
                 forceLongForm={forceLongForm}
                 isCompleted={Boolean(activeTopic && activePlaylist?.completedTopicIds.includes(activeTopic.topicId))}
                 hasNextTopic={Boolean(activePlaylist && activeTopicIndex >= 0 && activeTopicIndex < activePlaylist.topics.length - 1)}
+                resolvingTimestamps={resolvingTimestamps}
                 votesByVideoId={votesByVideoId}
                 onChangeMode={(m) => void handleChangeMode(m)}
                 onForceLongForm={setForceLongForm}
@@ -745,6 +896,7 @@ export default function App() {
                   }
                 }}
                 onVote={(vid, v) => void handleVote(vid, v)}
+                onPinTopicStart={handlePinTopicStart}
                 onOpenCreate={() => setShowCreateModal(true)}
               />
             </div>

@@ -1,5 +1,11 @@
 import type {
   ExamTier,
+  FlowchartDiagram,
+  FlowchartEdge,
+  FlowchartNode,
+  FlowchartNodeType,
+  MindMapDiagram,
+  MindMapNode,
   PlaylistTopicItem,
   StudyMode,
   SyllabusStructure,
@@ -299,7 +305,109 @@ export function sanitizeYoutubeVideoId(videoId: string): string {
   return /^[a-zA-Z0-9_-]{6,20}$/.test(cleaned) ? cleaned : '';
 }
 
-export function buildYoutubeEmbedUrl(videoId: string, isShort = false): string {
+export interface VideoChapter {
+  timeSeconds: number;
+  timeFormatted: string;
+  title: string;
+}
+
+/**
+ * Parse a timestamp string like "2:15", "02:15", or "1:04:30" into seconds.
+ * Returns null for invalid or malformed values.
+ */
+export function parseTimestampToSeconds(raw: string): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw.trim();
+  const match = cleaned.match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const hours = match[1] !== undefined ? Number(match[1]) : 0;
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3]);
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) return null;
+  if (seconds >= 60 || (match[1] !== undefined && minutes >= 60)) return null;
+  const total = hours * 3600 + minutes * 60 + seconds;
+  return total >= 0 && total <= 86400 ? total : null;
+}
+
+/**
+ * Format seconds into zero-padded MM:SS (or H:MM:SS when >= 1 hour).
+ */
+export function formatTimestamp(seconds: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * Format skipped intro seconds into human-friendly phrasing like "2m 15s" or "45s".
+ */
+export function formatSkippedDuration(seconds: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const parts: string[] = [];
+  if (hrs > 0) parts.push(`${hrs}h`);
+  if (mins > 0) parts.push(`${mins}m`);
+  if (secs > 0 || parts.length === 0) parts.push(`${secs}s`);
+  return parts.join(' ');
+}
+
+/**
+ * Extract structured chapter markers from a YouTube video description.
+ */
+export function extractChaptersFromDescription(description: string): VideoChapter[] {
+  if (!description || typeof description !== 'string') return [];
+  const lines = description.split(/\r?\n/);
+  const chapters: VideoChapter[] = [];
+  const seenTimes = new Set<number>();
+
+  const lineRegex = /^\s*(?:\[|\()?(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\]|\))?\s*[-–—:|•]?\s*(.+?)\s*$/;
+  const trailingRegex = /^\s*(.+?)\s+[-–—:|•]\s*(?:\[|\()?(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\]|\))?\s*$/;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.length > 180) continue;
+
+    let timeStr = '';
+    let title = '';
+    const leading = line.match(lineRegex);
+    if (leading) {
+      timeStr = `${leading[1] ? `${leading[1]}:` : ''}${leading[2]}:${leading[3]}`;
+      title = leading[4].trim();
+    } else {
+      const trailing = line.match(trailingRegex);
+      if (trailing) {
+        title = trailing[1].trim();
+        timeStr = `${trailing[2] ? `${trailing[2]}:` : ''}${trailing[3]}:${trailing[4]}`;
+      }
+    }
+
+    if (!timeStr || !title || title.length < 2) continue;
+    const secs = parseTimestampToSeconds(timeStr);
+    if (secs === null || seenTimes.has(secs)) continue;
+    seenTimes.add(secs);
+    chapters.push({
+      timeSeconds: secs,
+      timeFormatted: formatTimestamp(secs),
+      title: title.slice(0, 120),
+    });
+  }
+
+  return chapters.sort((a, b) => a.timeSeconds - b.timeSeconds).slice(0, 40);
+}
+
+export function buildYoutubeEmbedUrl(
+  videoId: string,
+  isShort = false,
+  startSeconds?: number | null,
+  endSeconds?: number | null
+): string {
   const id = sanitizeYoutubeVideoId(videoId);
   if (!id) return '';
   const params = new URLSearchParams({
@@ -308,6 +416,20 @@ export function buildYoutubeEmbedUrl(videoId: string, isShort = false): string {
     playsinline: '1',
     enablejsapi: '1',
   });
+  const safeStart =
+    typeof startSeconds === 'number' && Number.isFinite(startSeconds) && startSeconds > 0
+      ? Math.floor(startSeconds)
+      : 0;
+  if (safeStart > 0) {
+    params.set('start', String(safeStart));
+  }
+  if (
+    typeof endSeconds === 'number' &&
+    Number.isFinite(endSeconds) &&
+    endSeconds > safeStart
+  ) {
+    params.set('end', String(Math.floor(endSeconds)));
+  }
   if (isShort) {
     params.set('loop', '0');
   }
@@ -346,18 +468,188 @@ export function validateProfileForm(input: {
   return null;
 }
 
+/**
+ * Deterministically sanitize arbitrary text for safe inclusion inside Mermaid diagrams.
+ * Strips/normalizes characters that frequently break Mermaid parsers (parentheses, brackets,
+ * braces, quotes, semicolons, arrows, pipes, ampersands, angle brackets, backticks).
+ */
+export function sanitizeMermaidText(raw: string, maxLen = 44): string {
+  if (!raw || typeof raw !== 'string') return 'Concept';
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\[\]{}()"`'<>]/g, ' ')
+    .replace(/;/g, ',')
+    .replace(/\|/g, '/')
+    .replace(/&/g, 'and')
+    .replace(/->|=>/g, ' to ')
+    .replace(/#/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+  return cleaned || 'Concept';
+}
+
+export function sanitizeMermaidNodeId(rawId: string, fallback: string): string {
+  const cleaned = (rawId || '').replace(/[^a-zA-Z0-9_]/g, '_').replace(/^_+/, '');
+  if (!cleaned) return fallback;
+  return /^[a-zA-Z]/.test(cleaned) ? cleaned.slice(0, 24) : `n_${cleaned.slice(0, 20)}`;
+}
+
+/**
+ * Normalize either the new { title, branches } shape or legacy { label, children } MindMapNode shape
+ * into a bounded MindMapDiagram (max 5 branches, max 4 subtopics each).
+ */
+export function normalizeMindMapDiagram(raw: unknown, fallbackTitle: string): MindMapDiagram {
+  const titleFallback = String(fallbackTitle || 'Concept Overview').trim().slice(0, 60) || 'Concept Overview';
+  if (!raw || typeof raw !== 'object') {
+    return { title: titleFallback, branches: [] };
+  }
+  const obj = raw as Partial<MindMapDiagram & MindMapNode>;
+  const title =
+    (typeof obj.title === 'string' && obj.title.trim()) ||
+    (typeof obj.label === 'string' && obj.label.trim()) ||
+    titleFallback;
+
+  if (Array.isArray(obj.branches)) {
+    const branches = obj.branches
+      .slice(0, 5)
+      .map((b) => ({
+        label: String(b?.label || '').trim().slice(0, 60),
+        subtopics: Array.isArray(b?.subtopics)
+          ? b.subtopics.map((s) => String(s || '').trim().slice(0, 60)).filter(Boolean).slice(0, 4)
+          : [],
+      }))
+      .filter((b) => Boolean(b.label));
+    return { title: title.slice(0, 60), branches };
+  }
+
+  // Backward compatibility with previously cached MindMapNode documents
+  if (Array.isArray(obj.children)) {
+    const branches = obj.children
+      .slice(0, 5)
+      .map((child) => ({
+        label: String(child?.label || '').trim().slice(0, 60),
+        subtopics: Array.isArray(child?.children)
+          ? child.children.map((leaf) => String(leaf?.label || '').trim().slice(0, 60)).filter(Boolean).slice(0, 4)
+          : [],
+      }))
+      .filter((b) => Boolean(b.label));
+    return { title: title.slice(0, 60), branches };
+  }
+
+  return { title: title.slice(0, 60), branches: [] };
+}
+
+/**
+ * Normalize raw AI JSON into a bounded FlowchartDiagram (max 10 nodes, validated edges).
+ */
+export function normalizeFlowchartDiagram(raw: unknown, fallbackTitle: string): FlowchartDiagram {
+  const titleFallback = String(fallbackTitle || 'Concept Flow').trim().slice(0, 60) || 'Concept Flow';
+  if (!raw || typeof raw !== 'object') {
+    return { title: titleFallback, nodes: [], edges: [] };
+  }
+  const obj = raw as Partial<FlowchartDiagram>;
+  const title = (typeof obj.title === 'string' && obj.title.trim()) || titleFallback;
+  const allowedTypes = new Set<FlowchartNodeType>(['start', 'process', 'decision', 'end']);
+
+  const idMap = new Map<string, string>();
+  const usedIds = new Set<string>();
+  const nodes: FlowchartNode[] = [];
+
+  for (const rawNode of (Array.isArray(obj.nodes) ? obj.nodes : []).slice(0, 10)) {
+    const label = String(rawNode?.label || '').trim().slice(0, 60);
+    if (!label) continue;
+    const origId = String(rawNode?.id || `step_${nodes.length + 1}`);
+    let safeId = sanitizeMermaidNodeId(origId, `step_${nodes.length + 1}`);
+    let suffix = 1;
+    while (usedIds.has(safeId)) {
+      safeId = `${sanitizeMermaidNodeId(origId, 'step')}_${suffix++}`;
+    }
+    usedIds.add(safeId);
+    idMap.set(origId, safeId);
+    const rawType = String(rawNode?.type || 'process') as FlowchartNodeType;
+    nodes.push({
+      id: safeId,
+      label,
+      type: allowedTypes.has(rawType) ? rawType : 'process',
+    });
+  }
+
+  const edges: FlowchartEdge[] = [];
+  for (const rawEdge of (Array.isArray(obj.edges) ? obj.edges : []).slice(0, 16)) {
+    const fromId = idMap.get(String(rawEdge?.from || ''));
+    const toId = idMap.get(String(rawEdge?.to || ''));
+    if (!fromId || !toId || fromId === toId) continue;
+    const label = typeof rawEdge?.label === 'string' ? rawEdge.label.trim().slice(0, 28) : undefined;
+    edges.push(label ? { from: fromId, to: toId, label } : { from: fromId, to: toId });
+  }
+
+  return { title: title.slice(0, 60), nodes, edges };
+}
+
+/**
+ * Build strictly escaped Mermaid `mindmap` syntax from a normalized MindMapDiagram.
+ */
+export function buildMermaidMindMapFromDiagram(diagram: MindMapDiagram): string {
+  const lines = ['mindmap', `  root((${sanitizeMermaidText(diagram.title, 40)}))`];
+  for (const branch of diagram.branches.slice(0, 5)) {
+    lines.push(`    ${sanitizeMermaidText(branch.label, 38)}`);
+    for (const subtopic of branch.subtopics.slice(0, 4)) {
+      lines.push(`      ${sanitizeMermaidText(subtopic, 38)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Build strictly escaped Mermaid `flowchart TD` syntax with soft academic styling.
+ */
+export function buildMermaidFlowchartFromDiagram(diagram: FlowchartDiagram): string {
+  const lines: string[] = [
+    'flowchart TD',
+    '  classDef startNode fill:#DCFCE7,stroke:#059669,color:#0F172A,stroke-width:1.5px',
+    '  classDef processNode fill:#EEF2FF,stroke:#4338CA,color:#0F172A,stroke-width:1.5px',
+    '  classDef decisionNode fill:#FEF3C7,stroke:#D97706,color:#0F172A,stroke-width:1.5px',
+    '  classDef endNode fill:#E0F2FE,stroke:#0284C7,color:#0F172A,stroke-width:1.5px',
+  ];
+
+  for (const node of diagram.nodes.slice(0, 10)) {
+    const label = sanitizeMermaidText(node.label, 42);
+    if (node.type === 'start' || node.type === 'end') {
+      lines.push(`  ${node.id}(["${label}"])`);
+    } else if (node.type === 'decision') {
+      lines.push(`  ${node.id}{"${label}"}`);
+    } else {
+      lines.push(`  ${node.id}["${label}"]`);
+    }
+    const cls =
+      node.type === 'start'
+        ? 'startNode'
+        : node.type === 'decision'
+        ? 'decisionNode'
+        : node.type === 'end'
+        ? 'endNode'
+        : 'processNode';
+    lines.push(`  class ${node.id} ${cls}`);
+  }
+
+  for (const edge of diagram.edges.slice(0, 16)) {
+    if (edge.label) {
+      lines.push(`  ${edge.from} -->|"${sanitizeMermaidText(edge.label, 22)}"| ${edge.to}`);
+    } else {
+      lines.push(`  ${edge.from} --> ${edge.to}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
 export function buildMermaidMindMapSyntax(
   subjectTitle: string,
   rootLabel: string,
   children: Array<{ label: string; children?: Array<{ label: string }> }>
 ): string {
-  const clean = (s: string) => s.replace(/[\(\)\[\]\{\}"'`<>]/g, '').trim().slice(0, 46);
-  const lines = ['mindmap', `  root((${clean(rootLabel || subjectTitle)}))`];
-  for (const child of children.slice(0, 8)) {
-    lines.push(`    ${clean(child.label)}`);
-    for (const leaf of (child.children || []).slice(0, 5)) {
-      lines.push(`      ${clean(leaf.label)}`);
-    }
-  }
-  return lines.join('\n');
+  const diagram = normalizeMindMapDiagram({ label: rootLabel || subjectTitle, children }, subjectTitle);
+  return buildMermaidMindMapFromDiagram(diagram);
 }

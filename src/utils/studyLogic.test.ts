@@ -1,15 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildMermaidFlowchartFromDiagram,
+  buildMermaidMindMapFromDiagram,
   buildSyllabusCacheKey,
   buildTopicCacheKey,
+  buildYoutubeEmbedUrl,
   calculateProgressStats,
+  extractChaptersFromDescription,
   formatDuration,
+  formatSkippedDuration,
+  formatTimestamp,
   formatViewCount,
+  normalizeFlowchartDiagram,
+  normalizeMindMapDiagram,
   normalizeText,
   parseIsoDuration,
   parseManualTopicsInput,
+  parseTimestampToSeconds,
   resolveTopicPlayback,
+  sanitizeMermaidText,
   sanitizeYoutubeVideoId,
   selectBestRankedVideo,
   shouldDemoteVideo,
@@ -169,4 +179,85 @@ test('sanitizeYoutubeVideoId and validateProfileForm block invalid inputs', () =
   assert.ok(validateProfileForm({ branch: 'Custom', customBranch: '', year: '2nd Year', semester: 'Semester 1', languages: ['English'] }));
   assert.ok(validateProfileForm({ branch: 'CSE', year: '2nd Year', semester: 'Semester 1', languages: [] }));
   assert.equal(validateProfileForm({ branch: 'CSE', year: '2nd Year', semester: 'Semester 1', languages: ['English', 'Telugu'] }), null);
+});
+
+test('timestamp parsing, formatting, chapter extraction, and embed start/end params work accurately', () => {
+  assert.equal(parseTimestampToSeconds('02:15'), 135);
+  assert.equal(parseTimestampToSeconds('1:04:30'), 3870);
+  assert.equal(parseTimestampToSeconds('2:75'), null);
+  assert.equal(parseTimestampToSeconds('abc'), null);
+  assert.equal(formatTimestamp(135), '02:15');
+  assert.equal(formatTimestamp(3870), '1:04:30');
+  assert.equal(formatSkippedDuration(135), '2m 15s');
+  assert.equal(formatSkippedDuration(45), '45s');
+  assert.equal(formatSkippedDuration(120), '2m');
+
+  const chapters = extractChaptersFromDescription(`Welcome back!
+00:00 - Intro & Sponsor
+02:15 Deadlock Conditions
+[14:40] Banker Algorithm Example
+Invalid line here`);
+  assert.equal(chapters.length, 3);
+  assert.equal(chapters[0].timeSeconds, 0);
+  assert.equal(chapters[1].timeSeconds, 135);
+  assert.equal(chapters[1].title, 'Deadlock Conditions');
+  assert.equal(chapters[2].timeSeconds, 880);
+
+  const trimmedEmbed = buildYoutubeEmbedUrl('dQw4w9WgXcQ', false, 135, 880);
+  assert.ok(trimmedEmbed.includes('start=135'));
+  assert.ok(trimmedEmbed.includes('end=880'));
+  assert.ok(trimmedEmbed.includes('rel=0'));
+  assert.ok(trimmedEmbed.includes('modestbranding=1'));
+
+  const fullEmbed = buildYoutubeEmbedUrl('dQw4w9WgXcQ', false, 0, null);
+  assert.ok(!fullEmbed.includes('start='));
+  assert.ok(!fullEmbed.includes('end='));
+});
+
+test('Mermaid diagram normalizers and escapers neutralize breaking syntax characters', () => {
+  const cleaned = sanitizeMermaidText('O(n log n) & arr[i] = "val" -> C++ {fast};');
+  assert.ok(!/[()[\]{}"'<>`;|&]/.test(cleaned));
+
+  const mm = normalizeMindMapDiagram(
+    {
+      title: 'Binary Trees (O(log n))',
+      branches: [
+        { label: 'Traversal [DFS]', subtopics: ['Inorder -> sorted', 'Preorder "root"'] },
+      ],
+    },
+    'Fallback'
+  );
+  const mmSyntax = buildMermaidMindMapFromDiagram(mm);
+  assert.ok(mmSyntax.startsWith('mindmap\n'));
+  assert.ok(!mmSyntax.includes('[DFS]'));
+  assert.ok(!mmSyntax.includes('"root"'));
+
+  const legacyMm = normalizeMindMapDiagram(
+    { id: 'r', label: 'Legacy', children: [{ id: 'c1', label: 'Branch A', children: [{ id: 'l1', label: 'Leaf 1' }] }] },
+    'Fallback'
+  );
+  assert.equal(legacyMm.branches.length, 1);
+  assert.equal(legacyMm.branches[0].subtopics[0], 'Leaf 1');
+
+  const fc = normalizeFlowchartDiagram(
+    {
+      title: 'QuickSort (Steps)',
+      nodes: [
+        { id: '1', label: 'Start [arr]', type: 'start' },
+        { id: '2', label: 'len(arr) <= 1?', type: 'decision' },
+        { id: '3', label: 'Return arr', type: 'end' },
+      ],
+      edges: [
+        { from: '1', to: '2' },
+        { from: '2', to: '3', label: 'Yes (base)' },
+      ],
+    },
+    'QuickSort'
+  );
+  const fcSyntax = buildMermaidFlowchartFromDiagram(fc);
+  assert.ok(fcSyntax.startsWith('flowchart TD\n'));
+  assert.ok(fcSyntax.includes('n_1(["Start arr"])'));
+  assert.ok(fcSyntax.includes('n_2{"len arr = 1?"}'));
+  assert.ok(!fcSyntax.includes('<='));
+  assert.ok(fcSyntax.includes('-->|"Yes base"| n_3'));
 });

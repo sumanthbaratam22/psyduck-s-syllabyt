@@ -23,6 +23,7 @@
     "firebase": "^13.5.1",
     "lucide-react": "^0.546.0",
     "mammoth": "^1.13.1",
+    "mermaid": "^13.0.0",
     "multer": "^2.5.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

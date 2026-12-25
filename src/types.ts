@@ -66,6 +66,15 @@ export interface SyllabusStructure {
   units: SyllabusUnitInput[];
 }
 
+export type TimestampSource = 'chapters' | 'transcript' | 'community' | 'full';
+
+export interface VideoTimestampInfo {
+  startSeconds: number;
+  endSeconds: number | null;
+  timestampSource: TimestampSource;
+  timestampSummary?: string;
+}
+
 export interface VideoCandidate {
   videoId: string;
   title: string;
@@ -95,6 +104,10 @@ export interface TopicCacheEntry {
   longFormVideo: VideoCandidate | null;
   backupVideos: VideoCandidate[];
   cheatCard: CheatCard;
+  startSeconds?: number;
+  endSeconds?: number | null;
+  timestampSource?: TimestampSource;
+  timestampSummary?: string;
   source: 'youtube' | 'cache' | 'curated-fallback';
   updatedAtMs: number;
 }
@@ -112,6 +125,10 @@ export interface PlaylistTopicItem {
   longFormVideo: VideoCandidate | null;
   backupVideos: VideoCandidate[];
   cheatCard: CheatCard;
+  startSeconds?: number;
+  endSeconds?: number | null;
+  timestampSource?: TimestampSource;
+  timestampSummary?: string;
   completed: boolean;
 }
 
@@ -155,6 +172,38 @@ export interface MindMapNode {
   children?: MindMapNode[];
 }
 
+export type DiagramType = 'mindmap' | 'flowchart';
+
+export interface MindMapBranch {
+  label: string;
+  subtopics: string[];
+}
+
+export interface MindMapDiagram {
+  title: string;
+  branches: MindMapBranch[];
+}
+
+export type FlowchartNodeType = 'start' | 'process' | 'decision' | 'end';
+
+export interface FlowchartNode {
+  id: string;
+  label: string;
+  type: FlowchartNodeType;
+}
+
+export interface FlowchartEdge {
+  from: string;
+  to: string;
+  label?: string;
+}
+
+export interface FlowchartDiagram {
+  title: string;
+  nodes: FlowchartNode[];
+  edges: FlowchartEdge[];
+}
+
 export interface SummaryContent {
   headline: string;
   bulletPoints: string[];
@@ -168,7 +217,8 @@ export interface RevisionCacheRecord {
   topicTitle: string;
   flashcards?: FlashcardItem[];
   summary?: SummaryContent;
-  mindMap?: MindMapNode;
+  mindMap?: MindMapDiagram | MindMapNode;
+  flowchart?: FlowchartDiagram;
   updatedAtMs: number;
 }
 

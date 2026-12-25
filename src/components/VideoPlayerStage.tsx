@@ -1,12 +1,16 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   BookOpen,
   CheckCircle2,
   Circle,
+  Clock,
   ExternalLink,
   Lightbulb,
+  Loader2,
+  MapPin,
   PlayCircle,
+  RotateCcw,
   ThumbsDown,
   ThumbsUp,
   Zap,
@@ -18,7 +22,10 @@ import type {
 } from '../types';
 import {
   buildYoutubeEmbedUrl,
+  formatSkippedDuration,
+  formatTimestamp,
   formatViewCount,
+  parseTimestampToSeconds,
   resolveTopicPlayback,
 } from '../utils/studyLogic';
 
@@ -29,12 +36,14 @@ interface VideoPlayerStageProps {
   forceLongForm: boolean;
   isCompleted: boolean;
   hasNextTopic: boolean;
+  resolvingTimestamps?: boolean;
   votesByVideoId: Record<string, VideoVoteAggregate>;
   onChangeMode: (mode: StudyMode) => void;
   onForceLongForm: (forced: boolean) => void;
   onToggleComplete: () => void;
   onNextTopic: () => void;
   onVote: (videoId: string, vote: 'like' | 'dislike') => void;
+  onPinTopicStart: (startSeconds: number) => Promise<void>;
   onOpenCreate: () => void;
 }
 
@@ -45,14 +54,30 @@ export function VideoPlayerStage({
   forceLongForm,
   isCompleted,
   hasNextTopic,
+  resolvingTimestamps = false,
   votesByVideoId,
   onChangeMode,
   onForceLongForm,
   onToggleComplete,
   onNextTopic,
   onVote,
+  onPinTopicStart,
   onOpenCreate,
 }: VideoPlayerStageProps) {
+  const [watchFullOverride, setWatchFullOverride] = useState(false);
+  const [showPinForm, setShowPinForm] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [savingPin, setSavingPin] = useState(false);
+
+  // Reset overrides when switching topic or mode
+  useEffect(() => {
+    setWatchFullOverride(false);
+    setShowPinForm(false);
+    setPinInput(topic?.startSeconds && topic.startSeconds > 0 ? formatTimestamp(topic.startSeconds) : '');
+    setPinError('');
+  }, [topic?.topicId, studyMode, forceLongForm]);
+
   if (!topic) {
     return (
       <div className="bg-white border border-[#E2E8F0] rounded-2xl p-10 text-center space-y-4">
@@ -80,7 +105,51 @@ export function VideoPlayerStage({
     ? votesByVideoId[video.videoId] || { videoId: video.videoId, likes: 0, dislikes: 0, userVote: null }
     : { videoId: '', likes: 0, dislikes: 0, userVote: null };
 
-  const embedUrl = video ? buildYoutubeEmbedUrl(video.videoId, resolved.activeTier === 'short') : '';
+  // Precision timestamps apply to standard/long-form lectures (skip intros)
+  const isTimestampApplicable = resolved.activeTier === 'long-form';
+  const rawStart =
+    isTimestampApplicable && typeof topic.startSeconds === 'number' && topic.startSeconds > 0
+      ? Math.floor(topic.startSeconds)
+      : 0;
+  const rawEnd =
+    isTimestampApplicable &&
+    typeof topic.endSeconds === 'number' &&
+    topic.endSeconds > rawStart
+      ? Math.floor(topic.endSeconds)
+      : null;
+
+  const activeStart = watchFullOverride ? 0 : rawStart;
+  const activeEnd = watchFullOverride ? null : rawEnd;
+  const embedUrl = video
+    ? buildYoutubeEmbedUrl(video.videoId, resolved.activeTier === 'short', activeStart, activeEnd)
+    : '';
+
+  const timestampSource = topic.timestampSource || 'full';
+  const hasPrecisionClip = rawStart > 0 || (rawEnd !== null && isTimestampApplicable);
+
+  const handleSavePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError('');
+    const parsed = parseTimestampToSeconds(pinInput);
+    if (parsed === null) {
+      setPinError('Enter time as MM:SS (e.g., 02:15) or H:MM:SS.');
+      return;
+    }
+    if (video && video.durationSeconds > 0 && parsed >= video.durationSeconds - 5) {
+      setPinError(`Start time must be before ${formatTimestamp(video.durationSeconds)}.`);
+      return;
+    }
+    setSavingPin(true);
+    try {
+      await onPinTopicStart(parsed);
+      setWatchFullOverride(false);
+      setShowPinForm(false);
+    } catch {
+      setPinError('Could not save pinned timestamp right now.');
+    } finally {
+      setSavingPin(false);
+    }
+  };
 
   const tierLabel =
     resolved.activeTier === 'short'
@@ -237,9 +306,132 @@ export function VideoPlayerStage({
         </div>
       ) : video && embedUrl ? (
         <div className="bg-white border border-[#E2E8F0] rounded-2xl overflow-hidden">
+          {/* Compact Precision Timestamp Strip above video player */}
+          {isTimestampApplicable && (
+            <div className="px-4 py-2.5 bg-[#F8FAFC] border-b border-[#E2E8F0] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#475569] min-w-0">
+                  {resolvingTimestamps ? (
+                    <span className="inline-flex items-center gap-1.5 text-[#4338CA] font-medium">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Finding exact concept start…
+                    </span>
+                  ) : hasPrecisionClip && !watchFullOverride ? (
+                    <>
+                      <span className="inline-flex items-center gap-1 font-semibold text-[#B45309]">
+                        <Zap className="w-3.5 h-3.5" />
+                        {rawStart > 0
+                          ? `Skipped ${formatSkippedDuration(rawStart)} intro`
+                          : 'Focused topic segment'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums text-[#0F172A] font-medium">
+                        Playing {formatTimestamp(rawStart)} – {rawEnd !== null ? formatTimestamp(rawEnd) : formatTimestamp(video.durationSeconds)}
+                      </span>
+                      {timestampSource === 'community' && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-[#059669] font-medium">Community pin</span>
+                        </>
+                      )}
+                      {timestampSource === 'chapters' && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>From chapters</span>
+                        </>
+                      )}
+                      {timestampSource === 'transcript' && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>From transcript</span>
+                        </>
+                      )}
+                    </>
+                  ) : hasPrecisionClip && watchFullOverride ? (
+                    <span className="inline-flex items-center gap-1.5 text-[#475569]">
+                      <Clock className="w-3.5 h-3.5" />
+                      Playing full video from <span className="tabular-nums font-medium text-[#0F172A]">00:00</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 text-[#475569] font-medium">
+                      <Clock className="w-3.5 h-3.5" />
+                      Full Lecture
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {hasPrecisionClip && (
+                    <button
+                      type="button"
+                      onClick={() => setWatchFullOverride((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:border-[#4338CA] hover:text-[#4338CA] rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      {watchFullOverride ? 'Back to Topic Clip' : 'Watch Full Video'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPinError('');
+                      setPinInput(rawStart > 0 ? formatTimestamp(rawStart) : '');
+                      setShowPinForm((prev) => !prev);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#4338CA] bg-indigo-50/70 hover:bg-indigo-100 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <MapPin className="w-3 h-3" />
+                    {hasPrecisionClip ? 'Edit Start' : 'Pin Topic Start'}
+                  </button>
+                </div>
+              </div>
+
+              {showPinForm && (
+                <form
+                  onSubmit={(e) => void handleSavePin(e)}
+                  className="pt-2 border-t border-[#E2E8F0] flex flex-wrap items-center gap-2"
+                >
+                  <label htmlFor="pin-start-input" className="text-xs text-[#475569]">
+                    Concept starts at
+                  </label>
+                  <input
+                    id="pin-start-input"
+                    type="text"
+                    value={pinInput}
+                    onChange={(e) => {
+                      setPinInput(e.target.value);
+                      setPinError('');
+                    }}
+                    placeholder="02:15"
+                    className="w-24 px-2.5 py-1 text-xs font-mono tabular-nums bg-white border border-[#E2E8F0] rounded-md focus:outline-none focus:ring-2 focus:ring-[#4338CA]/25 focus:border-[#4338CA]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingPin}
+                    className="inline-flex items-center gap-1 px-3 py-1 bg-[#4338CA] hover:bg-[#3730A3] text-white text-xs font-semibold rounded-md transition-colors disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                  >
+                    {savingPin && <Loader2 className="w-3 h-3 animate-spin" />}
+                    Save Pin
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPinForm(false);
+                      setPinError('');
+                    }}
+                    className="px-2 py-1 text-xs font-medium text-[#475569] hover:text-[#0F172A] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  {pinError && <span className="text-xs text-rose-600">{pinError}</span>}
+                </form>
+              )}
+            </div>
+          )}
+
           <div className="relative w-full aspect-video bg-[#0F172A]">
             <iframe
-              key={`${video.videoId}-${resolved.activeTier}`}
+              key={`${video.videoId}-${resolved.activeTier}-${activeStart}-${activeEnd ?? 'end'}`}
               src={embedUrl}
               title={video.title}
               className="w-full h-full border-0"
@@ -272,10 +464,13 @@ export function VideoPlayerStage({
                 <h2 className="font-heading text-base sm:text-lg font-semibold text-[#0F172A] leading-snug">
                   {video.title}
                 </h2>
+                {topic.timestampSummary && hasPrecisionClip && !watchFullOverride && (
+                  <p className="text-xs text-[#475569] leading-relaxed">{topic.timestampSummary}</p>
+                )}
               </div>
 
               <a
-                href={`https://www.youtube.com/watch?v=${encodeURIComponent(video.videoId)}`}
+                href={`https://www.youtube.com/watch?v=${encodeURIComponent(video.videoId)}${activeStart > 0 ? `&t=${activeStart}s` : ''}`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-[#475569] hover:text-[#4338CA] whitespace-nowrap shrink-0"

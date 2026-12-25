@@ -1,9 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Check,
   ChevronLeft,
   ChevronRight,
-  Copy,
   FileText,
   Layers,
   Loader2,
@@ -16,18 +14,21 @@ import {
 import type {
   ApiHealthStatus,
   ChatMessage,
+  DiagramType,
   FlashcardItem,
-  MindMapNode,
+  FlowchartDiagram,
+  MindMapDiagram,
   PlaylistTopicItem,
   RevisionTab,
   SummaryContent,
 } from '../types';
-import { buildMermaidMindMapSyntax } from '../utils/studyLogic';
+import { normalizeFlowchartDiagram, normalizeMindMapDiagram } from '../utils/studyLogic';
 import {
   fetchRevisionCache,
   makeRevisionCacheKey,
   saveRevisionCacheField,
 } from '../lib/firestoreService';
+import { MermaidDiagramViewer } from './MermaidDiagramViewer';
 
 interface AiRevisionPanelProps {
   subjectTitle: string;
@@ -55,9 +56,9 @@ export function AiRevisionPanel({
   const [cardIndex, setCardIndex] = useState(0);
   const [isFlipped, setIsFlipped] = useState(false);
   const [summary, setSummary] = useState<SummaryContent | null>(null);
-  const [mindMap, setMindMap] = useState<MindMapNode | null>(null);
-  const [showMermaidCode, setShowMermaidCode] = useState(false);
-  const [copiedMermaid, setCopiedMermaid] = useState(false);
+  const [mindMap, setMindMap] = useState<MindMapDiagram | null>(null);
+  const [flowchart, setFlowchart] = useState<FlowchartDiagram | null>(null);
+  const [diagramType, setDiagramType] = useState<DiagramType>('mindmap');
   const [loadingTab, setLoadingTab] = useState<RevisionTab | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -72,19 +73,20 @@ export function AiRevisionPanel({
     setErrorMsg('');
     setCardIndex(0);
     setIsFlipped(false);
-    setShowMermaidCode(false);
     setMessages([]);
 
     if (!topic) {
       setFlashcards([]);
       setSummary(null);
       setMindMap(null);
+      setFlowchart(null);
       return;
     }
 
     setFlashcards([]);
     setSummary(null);
     setMindMap(null);
+    setFlowchart(null);
 
     if (!uid) return;
     let active = true;
@@ -92,28 +94,30 @@ export function AiRevisionPanel({
       if (!active || !cached) return;
       if (cached.flashcards?.length) setFlashcards(cached.flashcards);
       if (cached.summary) setSummary(cached.summary);
-      if (cached.mindMap) setMindMap(cached.mindMap);
+      if (cached.mindMap) setMindMap(normalizeMindMapDiagram(cached.mindMap, topic.title));
+      if (cached.flowchart) setFlowchart(normalizeFlowchartDiagram(cached.flowchart, topic.title));
     });
     return () => {
       active = false;
     };
   }, [topic?.topicId, cacheKey, uid]);
 
-  const generateAid = async (kind: 'flashcards' | 'summary' | 'mindmap') => {
+  const generateAid = async (kind: 'flashcards' | 'summary' | 'mindmap' | 'flowchart') => {
     if (!topic) return;
     setErrorMsg('');
     if (!apiHealth.geminiConfigured) {
-      setErrorMsg('GEMINI_API_KEY is not yet configured in Settings > Secrets. Add your key to generate custom AI revision aids.');
+      setErrorMsg('GEMINI_API_KEY is not yet configured on the server. Add your key to generate custom AI revision aids.');
       return;
     }
 
-    setLoadingTab(kind);
+    setLoadingTab(kind === 'flowchart' ? 'mindmap' : kind);
     try {
       const res = await fetch('/api/revision/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          type: kind,
+          type: kind === 'flowchart' ? 'mindmap' : kind,
+          ...(kind === 'mindmap' || kind === 'flowchart' ? { diagramType: kind } : {}),
           topicTitle: topic.title,
           videoTitle: activeVideoTitle,
           subjectTitle,
@@ -145,13 +149,23 @@ export function AiRevisionPanel({
         }
         onNotify('success', 'Last-minute revision sheet ready.');
       } else if (kind === 'mindmap' && data.mindMap) {
-        setMindMap(data.mindMap);
+        const normalized = normalizeMindMapDiagram(data.mindMap, topic.title);
+        setMindMap(normalized);
         if (uid) {
           void saveRevisionCacheField(cacheKey, activeVideoId, topic.title, uid, {
-            mindMap: data.mindMap,
+            mindMap: normalized,
           });
         }
-        onNotify('success', 'Concept mind map generated.');
+        onNotify('success', 'Concept mind map generated and cached.');
+      } else if (kind === 'flowchart' && data.flowchart) {
+        const normalized = normalizeFlowchartDiagram(data.flowchart, topic.title);
+        setFlowchart(normalized);
+        if (uid) {
+          void saveRevisionCacheField(cacheKey, activeVideoId, topic.title, uid, {
+            flowchart: normalized,
+          });
+        }
+        onNotify('success', 'Exam flowchart generated and cached.');
       }
     } catch {
       setErrorMsg('Network error while generating revision material.');
@@ -230,20 +244,6 @@ export function AiRevisionPanel({
       setErrorMsg('Network error reaching the doubt-clearing assistant.');
     } finally {
       setChatLoading(false);
-    }
-  };
-
-  const mermaidSyntax = mindMap
-    ? buildMermaidMindMapSyntax(subjectTitle, mindMap.label, mindMap.children || [])
-    : '';
-
-  const copyMermaid = async () => {
-    try {
-      await navigator.clipboard.writeText(mermaidSyntax);
-      setCopiedMermaid(true);
-      window.setTimeout(() => setCopiedMermaid(false), 2000);
-    } catch {
-      setCopiedMermaid(false);
     }
   };
 
@@ -488,62 +488,18 @@ export function AiRevisionPanel({
               </div>
             )}
 
-            {/* 3. Mind Map (Clean Interactive SVG Tree + Mermaid Syntax) */}
+            {/* 3. Mind Map & Flowchart (Mermaid.js interactive vector viewer) */}
             {activeTab === 'mindmap' && (
-              <div className="space-y-4">
-                {!mindMap ? (
-                  <EmptyAidState
-                    title="Concept Mind Map"
-                    description="Visualize how definitions, formulas, and subtopics connect in one scannable tree."
-                    loading={loadingTab === 'mindmap'}
-                    buttonLabel="Generate Mind Map"
-                    onAction={() => void generateAid('mindmap')}
-                  />
-                ) : (
-                  <>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-[#475569]">Concept Hierarchy</span>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowMermaidCode((prev) => !prev)}
-                          className="text-xs font-medium text-[#4338CA] hover:underline cursor-pointer"
-                        >
-                          {showMermaidCode ? 'Visual Tree' : 'Mermaid Syntax'}
-                        </button>
-                        {showMermaidCode && (
-                          <button
-                            type="button"
-                            onClick={copyMermaid}
-                            className="inline-flex items-center gap-1 text-xs text-[#475569] hover:text-[#0F172A] cursor-pointer"
-                          >
-                            {copiedMermaid ? <Check className="w-3.5 h-3.5 text-[#059669]" /> : <Copy className="w-3.5 h-3.5" />}
-                            {copiedMermaid ? 'Copied' : 'Copy'}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {showMermaidCode ? (
-                      <pre className="p-3.5 rounded-xl bg-[#0F172A] text-slate-100 text-[11px] font-mono overflow-x-auto leading-relaxed">
-                        {mermaidSyntax}
-                      </pre>
-                    ) : (
-                      <MindMapTreeSvg root={mindMap} />
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => void generateAid('mindmap')}
-                      disabled={loadingTab === 'mindmap'}
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#475569] hover:text-[#4338CA] cursor-pointer"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      Regenerate Mind Map
-                    </button>
-                  </>
-                )}
-              </div>
+              <MermaidDiagramViewer
+                topicTitle={topic.title}
+                diagramType={diagramType}
+                mindMap={mindMap}
+                flowchart={flowchart}
+                loading={loadingTab === 'mindmap'}
+                onChangeType={setDiagramType}
+                onGenerate={(type) => void generateAid(type)}
+                onNotify={onNotify}
+              />
             )}
 
             {/* 4. Grounded Doubt-Clearing AI Chatbot */}
@@ -646,48 +602,6 @@ function EmptyAidState({
         {loading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
         {buttonLabel}
       </button>
-    </div>
-  );
-}
-
-function MindMapTreeSvg({ root }: { root: MindMapNode }) {
-  const branches = root.children || [];
-  return (
-    <div className="space-y-3">
-      {/* Root Node */}
-      <div className="px-4 py-2.5 rounded-xl bg-[#4338CA] text-white text-xs font-heading font-semibold text-center">
-        {root.label}
-      </div>
-
-      {/* Connecting Branch Cards */}
-      <div className="relative pl-5 space-y-3">
-        <div className="absolute left-2 top-0 bottom-3 w-px bg-[#CBD5E1]" aria-hidden="true" />
-        {branches.map((branch) => (
-          <div key={branch.id} className="relative">
-            <div className="absolute -left-3 top-4 w-3 h-px bg-[#CBD5E1]" aria-hidden="true" />
-            <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] space-y-2">
-              <div className="flex items-center gap-2">
-                <svg className="w-2.5 h-2.5 shrink-0" viewBox="0 0 10 10" aria-hidden="true">
-                  <circle cx="5" cy="5" r="4" fill="#059669" />
-                </svg>
-                <span className="font-heading text-xs font-semibold text-[#0F172A]">
-                  {branch.label}
-                </span>
-              </div>
-              {branch.children && branch.children.length > 0 && (
-                <ul className="pl-4 space-y-1">
-                  {branch.children.map((leaf) => (
-                    <li key={leaf.id} className="text-[11px] text-[#475569] flex items-start gap-1.5">
-                      <span className="text-[#94A3B8] select-none">—</span>
-                      <span>{leaf.label}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          </div>
-        ))}
-      </div>
     </div>
   );
 }

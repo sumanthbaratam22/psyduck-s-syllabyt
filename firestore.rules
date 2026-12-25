@@ -47,12 +47,19 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidTopicCache(data) {
+    function isValidTopicTimestampFields(data) {
+      return (!('startSeconds' in data) || (data.startSeconds is int && data.startSeconds >= 0 && data.startSeconds <= 86400))
+        && (!('endSeconds' in data) || data.endSeconds == null || (data.endSeconds is int && data.endSeconds > 0 && data.endSeconds <= 86400))
+        && (!('timestampSource' in data) || (data.timestampSource in ['chapters', 'transcript', 'community', 'full']))
+        && (!('timestampSummary' in data) || (data.timestampSummary is string && data.timestampSummary.size() <= 200));
+    }
+
+    function isValidTopicCacheShape(data) {
       return data.keys().hasAll([
           'cacheKey', 'normalizedTopic', 'language', 'displayTopic', 'isDerivationHeavy', 'backupVideos', 'cheatCard', 'source', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'cacheKey', 'normalizedTopic', 'language', 'displayTopic', 'isDerivationHeavy', 'shortVideo', 'under5MinVideo', 'longFormVideo', 'backupVideos', 'cheatCard', 'source', 'createdBy', 'createdAt', 'updatedAt'
+          'cacheKey', 'normalizedTopic', 'language', 'displayTopic', 'isDerivationHeavy', 'shortVideo', 'under5MinVideo', 'longFormVideo', 'backupVideos', 'cheatCard', 'startSeconds', 'endSeconds', 'timestampSource', 'timestampSummary', 'source', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.cacheKey is string && isValidId(data.cacheKey)
         && data.normalizedTopic is string && data.normalizedTopic.size() <= 120
@@ -61,8 +68,9 @@ service cloud.firestore {
         && data.isDerivationHeavy is bool
         && data.backupVideos is list && data.backupVideos.size() <= 5
         && data.cheatCard is map
+        && isValidTopicTimestampFields(data)
         && data.source in ['youtube', 'cache', 'curated-fallback']
-        && data.createdBy is string && data.createdBy.size() <= 128 && data.createdBy == request.auth.uid
+        && data.createdBy is string && data.createdBy.size() <= 128
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -147,13 +155,14 @@ service cloud.firestore {
 
     function isValidRevisionCache(data) {
       return data.keys().hasAll(['cacheKey', 'videoId', 'topicTitle', 'createdBy', 'updatedAt'])
-        && data.keys().hasOnly(['cacheKey', 'videoId', 'topicTitle', 'flashcards', 'summary', 'mindMap', 'createdBy', 'updatedAt'])
+        && data.keys().hasOnly(['cacheKey', 'videoId', 'topicTitle', 'flashcards', 'summary', 'mindMap', 'flowchart', 'createdBy', 'updatedAt'])
         && data.cacheKey is string && isValidId(data.cacheKey)
         && data.videoId is string && data.videoId.size() <= 40
         && data.topicTitle is string && data.topicTitle.size() <= 240
         && (!('flashcards' in data) || (data.flashcards is list && data.flashcards.size() <= 15))
         && (!('summary' in data) || (data.summary is map))
         && (!('mindMap' in data) || (data.mindMap is map))
+        && (!('flowchart' in data) || (data.flowchart is map))
         && data.createdBy is string && data.createdBy.size() <= 128
         && data.updatedAt is timestamp;
     }
@@ -177,16 +186,26 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 2. Global Topic Video Cache (exact cacheKey get only; prevents scraping)
+    // 2. Global Topic Video Cache (exact cacheKey get only; timestamp fields updatable by signed-in learners)
     match /topicCache/{cacheKey} {
       allow get: if isSignedIn() && isValidId(cacheKey);
       allow list: if false;
       allow create: if isSignedIn() && isValidId(cacheKey)
-        && isValidTopicCache(incoming())
+        && isValidTopicCacheShape(incoming())
+        && incoming().createdBy == request.auth.uid
         && incoming().cacheKey == cacheKey
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update, delete: if false;
+      allow update: if isSignedIn() && isValidId(cacheKey)
+        && isValidTopicCacheShape(incoming())
+        && incoming().cacheKey == existing().cacheKey
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'startSeconds', 'endSeconds', 'timestampSource', 'timestampSummary', 'updatedAt'
+        ]);
+      allow delete: if false;
     }
 
     // 3. Global Syllabus Hash Cache (exact syllabusHash get only)
@@ -276,7 +295,7 @@ service cloud.firestore {
       }
     }
 
-    // 7. Cached AI Revision Suite (exact cacheKey get only)
+    // 7. Cached AI Revision Suite (exact cacheKey get only; supports mindMap & flowchart)
     match /revisionCache/{cacheKey} {
       allow get: if isSignedIn() && isValidId(cacheKey);
       allow list: if false;
@@ -290,7 +309,7 @@ service cloud.firestore {
         && incoming().cacheKey == existing().cacheKey
         && incoming().createdBy == existing().createdBy
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['flashcards', 'summary', 'mindMap', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['flashcards', 'summary', 'mindMap', 'flowchart', 'updatedAt']);
       allow delete: if false;
     }
   }

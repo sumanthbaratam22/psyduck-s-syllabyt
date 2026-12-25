@@ -8,7 +8,11 @@ import mammoth from 'mammoth';
 import { GoogleGenAI } from '@google/genai';
 import {
   buildTopicCacheKey,
+  extractChaptersFromDescription,
   formatDuration,
+  formatTimestamp,
+  normalizeFlowchartDiagram,
+  normalizeMindMapDiagram,
   normalizeText,
   parseIsoDuration,
   sanitizeYoutubeVideoId,
@@ -16,10 +20,10 @@ import {
 import type {
   CheatCard,
   FlashcardItem,
-  MindMapNode,
   SummaryContent,
   SyllabusStructure,
   VideoCandidate,
+  VideoTimestampInfo,
 } from '../src/types.ts';
 
 const MODEL_NAME = 'gemini-3.5-flash-lite';
@@ -99,7 +103,7 @@ function getGeminiClient(): GoogleGenAI | null {
   if (!key) return null;
   return new GoogleGenAI({
     apiKey: key,
-    httpOptions: { headers: { 'User-Agent': 'syllabistream-api' } },
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
 
@@ -189,6 +193,299 @@ async function verifyYoutubeShortHead(videoId: string): Promise<boolean> {
   }
 }
 
+function isAllowedCaptionHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'www.youtube.com' || host === 'youtube.com' || host === 'video.google.com';
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, num) => {
+      const code = Number(num);
+      return Number.isFinite(code) && code > 0 && code < 1114111 ? String.fromCharCode(code) : '';
+    });
+}
+
+/**
+ * Attempt to retrieve timed captions for a sanitized YouTube video ID strictly from allowlisted YouTube hosts.
+ * Returns compact `[MM:SS] text` lines, or empty string when captions are unavailable.
+ */
+async function fetchYoutubeTimedTranscript(videoId: string): Promise<string> {
+  const safeId = sanitizeYoutubeVideoId(videoId);
+  if (!safeId) return '';
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
+
+  try {
+    const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(safeId)}&hl=en`;
+    const watchRes = await fetch(watchUrl, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+    if (!watchRes.ok) return '';
+    const html = await watchRes.text();
+
+    // Extract captionTracks JSON snippet safely
+    const tracksMatch = html.match(/"captionTracks"\s*:\s*(\[\{[\s\S]*?\}\])/);
+    if (!tracksMatch) return '';
+
+    let tracks: Array<{ baseUrl?: string; languageCode?: string; kind?: string }> = [];
+    try {
+      tracks = JSON.parse(tracksMatch[1]) as Array<{ baseUrl?: string; languageCode?: string; kind?: string }>;
+    } catch {
+      return '';
+    }
+    if (!Array.isArray(tracks) || tracks.length === 0) return '';
+
+    const preferred =
+      tracks.find((t) => t.languageCode?.startsWith('en') && t.kind !== 'asr') ||
+      tracks.find((t) => t.languageCode?.startsWith('en')) ||
+      tracks[0];
+    if (!preferred?.baseUrl || typeof preferred.baseUrl !== 'string') return '';
+
+    let captionUrl: URL;
+    try {
+      captionUrl = new URL(preferred.baseUrl);
+    } catch {
+      return '';
+    }
+    if (captionUrl.protocol !== 'https:' || !isAllowedCaptionHost(captionUrl.hostname)) {
+      return '';
+    }
+
+    captionUrl.searchParams.set('fmt', 'json3');
+    const capRes = await fetch(captionUrl.toString(), {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; SyllabiStreamCaptions/1.0)',
+      },
+    });
+    if (!capRes.ok) return '';
+
+    const rawBody = await capRes.text();
+    const lines: string[] = [];
+
+    if (rawBody.trim().startsWith('{')) {
+      try {
+        const json3 = JSON.parse(rawBody) as {
+          events?: Array<{ tStartMs?: number; segs?: Array<{ utf8?: string }> }>;
+        };
+        let lastBucket = -1;
+        for (const ev of json3.events || []) {
+          const text = (ev.segs || [])
+            .map((s) => s.utf8 || '')
+            .join('')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (!text || typeof ev.tStartMs !== 'number') continue;
+          const secs = Math.floor(ev.tStartMs / 1000);
+          // Group into ~10-second windows to keep prompt compact & accurate
+          const bucket = Math.floor(secs / 10);
+          if (bucket !== lastBucket) {
+            lines.push(`[${formatTimestamp(secs)}] ${text}`);
+            lastBucket = bucket;
+          } else if (lines.length > 0 && lines[lines.length - 1].length < 220) {
+            lines[lines.length - 1] += ` ${text}`;
+          }
+          if (lines.length >= 160) break;
+        }
+      } catch {
+        return '';
+      }
+    } else {
+      // Fallback XML <text start="12.3" dur="4.0">...</text>
+      const textRegex = /<text[^>]*start="([\d.]+)"[^>]*>([\s\S]*?)<\/text>/g;
+      let match: RegExpExecArray | null;
+      let lastBucket = -1;
+      while ((match = textRegex.exec(rawBody)) !== null) {
+        const secs = Math.floor(Number(match[1]) || 0);
+        const content = decodeXmlEntities(match[2].replace(/<[^>]+>/g, ' '))
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!content) continue;
+        const bucket = Math.floor(secs / 10);
+        if (bucket !== lastBucket) {
+          lines.push(`[${formatTimestamp(secs)}] ${content}`);
+          lastBucket = bucket;
+        } else if (lines.length > 0 && lines[lines.length - 1].length < 220) {
+          lines[lines.length - 1] += ` ${content}`;
+        }
+        if (lines.length >= 160) break;
+      }
+    }
+
+    return lines.join('\n').slice(0, 12000);
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function sanitizeTimestampRange(
+  rawStart: unknown,
+  rawEnd: unknown,
+  durationSeconds: number
+): { startSeconds: number; endSeconds: number | null } {
+  const maxDur = durationSeconds > 0 ? Math.min(durationSeconds, 86400) : 86400;
+  let start = Math.floor(Number(rawStart));
+  if (!Number.isFinite(start) || start < 0 || start >= maxDur - 10) {
+    start = 0;
+  }
+  let end: number | null = null;
+  if (rawEnd !== null && rawEnd !== undefined && rawEnd !== '') {
+    const parsedEnd = Math.floor(Number(rawEnd));
+    if (Number.isFinite(parsedEnd) && parsedEnd > start + 15 && parsedEnd <= maxDur) {
+      end = parsedEnd;
+    }
+  }
+  return { startSeconds: start, endSeconds: end };
+}
+
+/**
+ * 3-Tier Precision Timestamp Waterfall:
+ * Tier 1: Parse chapter timestamps from video description + pick range via gemini-3.5-flash-lite.
+ * Tier 2: Fetch timed captions on backend (allowlisted YouTube host) + pick range via gemini-3.5-flash-lite.
+ * Tier 3: Safe fallback to { startSeconds: 0, endSeconds: null, timestampSource: 'full' }.
+ */
+async function resolveTopicTimestamps(
+  ai: GoogleGenAI | null,
+  videoId: string,
+  fullDescription: string,
+  durationSeconds: number,
+  topicTitle: string,
+  subjectTitle: string
+): Promise<VideoTimestampInfo> {
+  const safeFallback: VideoTimestampInfo = {
+    startSeconds: 0,
+    endSeconds: null,
+    timestampSource: 'full',
+  };
+
+  if (!ai || !sanitizeYoutubeVideoId(videoId)) {
+    return safeFallback;
+  }
+
+  const timestampSchema = {
+    type: 'object',
+    properties: {
+      startSeconds: { type: 'integer' },
+      endSeconds: { type: ['integer', 'null'] },
+      summary: { type: 'string' },
+    },
+    required: ['startSeconds', 'endSeconds', 'summary'],
+  };
+
+  // Tier 1: Description Chapters
+  const chapters = extractChaptersFromDescription(fullDescription);
+  if (chapters.length >= 2) {
+    try {
+      const prompt = `You are selecting the exact video segment for the college syllabus topic "${topicTitle}"${subjectTitle ? ` in "${subjectTitle}"` : ''}.
+Video total duration: ${durationSeconds} seconds (${formatTimestamp(durationSeconds)}).
+Available description chapters:
+${chapters.map((c) => `- ${c.timeFormatted} (${c.timeSeconds}s): ${c.title}`).join('\n')}
+
+Rules:
+- Skip channel intros, greetings, sponsor reads, exam pep talks, and unrelated topics.
+- Set startSeconds to the exact chapter start where "${topicTitle}" begins explaining.
+- Set endSeconds to the start of the next unrelated chapter (or null if it runs until the end of the video).
+- If the whole video covers "${topicTitle}" starting right after an intro, start right after the intro.
+- summary: concise 1-sentence note (max 140 chars) describing what plays in this segment.`;
+
+      const interaction = await ai.interactions.create({
+        model: MODEL_NAME,
+        input: prompt,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: timestampSchema,
+        },
+      });
+
+      const parsed = parseModelJson<{
+        startSeconds?: number;
+        endSeconds?: number | null;
+        summary?: string;
+      }>(interaction.output_text, {});
+
+      const range = sanitizeTimestampRange(parsed.startSeconds, parsed.endSeconds, durationSeconds);
+      if (range.startSeconds > 0 || range.endSeconds !== null) {
+        return {
+          startSeconds: range.startSeconds,
+          endSeconds: range.endSeconds,
+          timestampSource: 'chapters',
+          timestampSummary: parsed.summary ? String(parsed.summary).trim().slice(0, 180) : undefined,
+        };
+      }
+    } catch {
+      // Proceed silently to Tier 2
+    }
+  }
+
+  // Tier 2: Timed Transcript Fallback
+  try {
+    const transcript = await fetchYoutubeTimedTranscript(videoId);
+    if (transcript.length > 80) {
+      const prompt = `You are finding the exact start and end timestamps where the college syllabus topic "${topicTitle}"${subjectTitle ? ` in "${subjectTitle}"` : ''} is explained.
+Video total duration: ${durationSeconds} seconds (${formatTimestamp(durationSeconds)}).
+Timed transcript lines ([MM:SS] text):
+${transcript}
+
+Rules:
+- Explicitly skip channel intros, greetings, subscribe reminders, sponsor reads, and unrelated topics.
+- Return startSeconds (integer seconds) where the actual concept explanation starts.
+- Return endSeconds (integer seconds) where this topic finishes before unrelated wrap-up/outro, or null if it runs to the end.
+- If the video genuinely begins explaining the concept within the first 10 seconds, return startSeconds: 0.
+- summary: concise 1-sentence note (max 140 chars).`;
+
+      const interaction = await ai.interactions.create({
+        model: MODEL_NAME,
+        input: prompt,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: timestampSchema,
+        },
+      });
+
+      const parsed = parseModelJson<{
+        startSeconds?: number;
+        endSeconds?: number | null;
+        summary?: string;
+      }>(interaction.output_text, {});
+
+      const range = sanitizeTimestampRange(parsed.startSeconds, parsed.endSeconds, durationSeconds);
+      if (range.startSeconds > 0 || range.endSeconds !== null) {
+        return {
+          startSeconds: range.startSeconds,
+          endSeconds: range.endSeconds,
+          timestampSource: 'transcript',
+          timestampSummary: parsed.summary ? String(parsed.summary).trim().slice(0, 180) : undefined,
+        };
+      }
+    }
+  } catch {
+    // Proceed silently to Tier 3
+  }
+
+  // Tier 3: Safe full-lecture fallback
+  return safeFallback;
+}
+
 interface YoutubeRawSearchItem {
   id?: { videoId?: string };
   snippet?: {
@@ -221,7 +518,15 @@ interface YoutubeRawVideoItem {
   };
 }
 
-async function fetchYoutubeCandidates(topic: string, language: string, youtubeKey: string): Promise<VideoCandidate[]> {
+interface VideoCandidateWithDescription extends VideoCandidate {
+  fullDescription: string;
+}
+
+async function fetchYoutubeCandidates(
+  topic: string,
+  language: string,
+  youtubeKey: string
+): Promise<VideoCandidateWithDescription[]> {
   const query = `${topic} lecture tutorial ${language}`.trim();
   const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
   searchUrl.searchParams.set('part', 'snippet');
@@ -257,10 +562,11 @@ async function fetchYoutubeCandidates(topic: string, language: string, youtubeKe
   const videosData = (await videosRes.json()) as { items?: YoutubeRawVideoItem[] };
 
   return (videosData.items || [])
-    .map((item): VideoCandidate | null => {
+    .map((item): VideoCandidateWithDescription | null => {
       const videoId = sanitizeYoutubeVideoId(item.id || '');
       if (!videoId) return null;
       const durationSeconds = parseIsoDuration(item.contentDetails?.duration || '');
+      const fullDescription = String(item.snippet?.description || '');
       const thumbnailUrl =
         item.snippet?.thumbnails?.high?.url ||
         item.snippet?.thumbnails?.medium?.url ||
@@ -274,11 +580,18 @@ async function fetchYoutubeCandidates(topic: string, language: string, youtubeKe
         durationSeconds,
         durationFormatted: formatDuration(durationSeconds),
         viewCount: Number(item.statistics?.viewCount || 0) || 0,
-        descriptionSnippet: (item.snippet?.description || '').slice(0, 280),
+        descriptionSnippet: fullDescription.slice(0, 280),
         publishedAt: item.snippet?.publishedAt,
+        fullDescription,
       };
     })
-    .filter((item): item is VideoCandidate => item !== null && item.durationSeconds >= 30);
+    .filter((item): item is VideoCandidateWithDescription => item !== null && item.durationSeconds >= 30);
+}
+
+function stripFullDescription(candidate: VideoCandidateWithDescription | null): VideoCandidate | null {
+  if (!candidate) return null;
+  const { fullDescription: _omit, ...rest } = candidate;
+  return rest;
 }
 
 const app = express();
@@ -461,7 +774,7 @@ If a subject title is not visible, infer a clear academic title or use "${fallba
   }
 });
 
-// Curate a single topic using YouTube Data API v3 + Gemini clickbait filter + Short HEAD check
+// Curate a single topic using YouTube Data API v3 + Gemini clickbait filter + Short HEAD check + 3-Tier Timestamps
 app.post('/api/youtube/curate-topic', async (req: Request, res: Response) => {
   const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim().slice(0, 240) : '';
   const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 60) : 'English';
@@ -594,41 +907,54 @@ ${JSON.stringify(compactCandidates)}`;
 
     const byId = new Map(candidates.map((c) => [c.videoId, c]));
 
-    let shortVideo =
+    let shortVideoWithDesc: VideoCandidateWithDescription | null =
       byId.get(shortVideoId) || candidates.find((c) => c.durationSeconds >= 45 && c.durationSeconds <= 180) || null;
-    if (shortVideo && shortVideo.durationSeconds >= 45 && shortVideo.durationSeconds <= 180) {
-      const verified = await verifyYoutubeShortHead(shortVideo.videoId);
+    if (shortVideoWithDesc && shortVideoWithDesc.durationSeconds >= 45 && shortVideoWithDesc.durationSeconds <= 180) {
+      const verified = await verifyYoutubeShortHead(shortVideoWithDesc.videoId);
       if (verified) {
-        shortVideo = { ...shortVideo, isVerifiedShort: true };
+        shortVideoWithDesc = { ...shortVideoWithDesc, isVerifiedShort: true };
       } else {
-        shortVideo = null;
+        shortVideoWithDesc = null;
       }
     } else {
-      shortVideo = null;
+      shortVideoWithDesc = null;
     }
 
-    const under5MinVideo =
+    const under5WithDesc =
       byId.get(under5VideoId) || candidates.find((c) => c.durationSeconds > 0 && c.durationSeconds <= 300) || null;
 
-    const longFormVideo =
+    const longFormWithDesc =
       byId.get(longFormVideoId) ||
       [...candidates].sort((a, b) => b.durationSeconds - a.durationSeconds)[0] ||
       candidates[0] ||
       null;
 
-    const backupVideos = backupIds
+    const backupWithDesc = backupIds
       .map((id) => byId.get(id))
-      .filter((v): v is VideoCandidate => Boolean(v) && v?.videoId !== longFormVideo?.videoId)
+      .filter((v): v is VideoCandidateWithDescription => Boolean(v) && v?.videoId !== longFormWithDesc?.videoId)
       .slice(0, 2);
 
-    if (backupVideos.length < 2) {
+    if (backupWithDesc.length < 2) {
       for (const c of candidates) {
-        if (c.videoId !== longFormVideo?.videoId && !backupVideos.some((b) => b.videoId === c.videoId)) {
-          backupVideos.push(c);
-          if (backupVideos.length >= 2) break;
+        if (c.videoId !== longFormWithDesc?.videoId && !backupWithDesc.some((b) => b.videoId === c.videoId)) {
+          backupWithDesc.push(c);
+          if (backupWithDesc.length >= 2) break;
         }
       }
     }
+
+    // Run 3-tier timestamp waterfall on the primary long-form lecture (never throws)
+    const timestampTarget = longFormWithDesc || under5WithDesc;
+    const timestampInfo = timestampTarget
+      ? await resolveTopicTimestamps(
+          ai,
+          timestampTarget.videoId,
+          timestampTarget.fullDescription,
+          timestampTarget.durationSeconds,
+          topic,
+          subjectTitle
+        )
+      : { startSeconds: 0, endSeconds: null, timestampSource: 'full' as const };
 
     const cacheKey = buildTopicCacheKey(topic, language);
 
@@ -640,11 +966,16 @@ ${JSON.stringify(compactCandidates)}`;
         language,
         displayTopic: topic,
         isDerivationHeavy,
-        shortVideo,
-        under5MinVideo: under5MinVideo && under5MinVideo.durationSeconds <= 300 ? under5MinVideo : null,
-        longFormVideo,
-        backupVideos,
+        shortVideo: stripFullDescription(shortVideoWithDesc),
+        under5MinVideo:
+          under5WithDesc && under5WithDesc.durationSeconds <= 300 ? stripFullDescription(under5WithDesc) : null,
+        longFormVideo: stripFullDescription(longFormWithDesc),
+        backupVideos: backupWithDesc.map((v) => stripFullDescription(v)!).filter(Boolean),
         cheatCard,
+        startSeconds: timestampInfo.startSeconds,
+        endSeconds: timestampInfo.endSeconds,
+        timestampSource: timestampInfo.timestampSource,
+        ...(timestampInfo.timestampSummary ? { timestampSummary: timestampInfo.timestampSummary } : {}),
         source: 'youtube',
         updatedAtMs: Date.now(),
       },
@@ -655,7 +986,53 @@ ${JSON.stringify(compactCandidates)}`;
   }
 });
 
-// Generate on-demand AI revision aids (flashcards, summary, mindmap)
+// On-demand timestamp resolution for previously cached topics without timestamp metadata
+app.post('/api/youtube/timestamps', async (req: Request, res: Response) => {
+  const videoId = sanitizeYoutubeVideoId(typeof req.body?.videoId === 'string' ? req.body.videoId : '');
+  const topicTitle = typeof req.body?.topicTitle === 'string' ? req.body.topicTitle.trim().slice(0, 240) : '';
+  const subjectTitle = typeof req.body?.subjectTitle === 'string' ? req.body.subjectTitle.trim().slice(0, 160) : '';
+  const fallbackDuration = Math.max(0, Math.floor(Number(req.body?.durationSeconds) || 0));
+
+  if (!videoId || !topicTitle) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_REQUEST',
+      message: 'Valid videoId and topicTitle are required.',
+    });
+    return;
+  }
+
+  let fullDescription = '';
+  let durationSeconds = fallbackDuration;
+  const youtubeKey = getYoutubeKey();
+
+  if (youtubeKey) {
+    try {
+      const videosUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
+      videosUrl.searchParams.set('part', 'snippet,contentDetails');
+      videosUrl.searchParams.set('id', videoId);
+      videosUrl.searchParams.set('key', youtubeKey);
+      const vidRes = await fetch(videosUrl.toString());
+      if (vidRes.ok) {
+        const vidData = (await vidRes.json()) as { items?: YoutubeRawVideoItem[] };
+        const first = vidData.items?.[0];
+        if (first) {
+          fullDescription = String(first.snippet?.description || '');
+          const parsedDur = parseIsoDuration(first.contentDetails?.duration || '');
+          if (parsedDur > 0) durationSeconds = parsedDur;
+        }
+      }
+    } catch {
+      // Fall through safely to Tier 2 transcript / Tier 3 full
+    }
+  }
+
+  const ai = getGeminiClient();
+  const timestamps = await resolveTopicTimestamps(ai, videoId, fullDescription, durationSeconds, topicTitle, subjectTitle);
+  res.json({ ok: true, timestamps });
+});
+
+// Generate on-demand AI revision aids (flashcards, summary, mindmap, flowchart)
 app.post('/api/revision/generate', async (req: Request, res: Response) => {
   const ai = getGeminiClient();
   if (!ai) {
@@ -667,13 +1044,16 @@ app.post('/api/revision/generate', async (req: Request, res: Response) => {
     return;
   }
 
-  const type = req.body?.type;
+  const rawType = String(req.body?.type || '');
+  const diagramType = req.body?.diagramType === 'flowchart' || rawType === 'flowchart' ? 'flowchart' : 'mindmap';
+  const effectiveType = rawType === 'flowchart' ? 'flowchart' : rawType === 'mindmap' ? diagramType : rawType;
+
   const topicTitle = typeof req.body?.topicTitle === 'string' ? req.body.topicTitle.trim().slice(0, 240) : '';
   const videoTitle = typeof req.body?.videoTitle === 'string' ? req.body.videoTitle.trim().slice(0, 240) : '';
   const subjectTitle = typeof req.body?.subjectTitle === 'string' ? req.body.subjectTitle.trim().slice(0, 160) : '';
   const language = typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 60) : 'English';
 
-  if (!['flashcards', 'summary', 'mindmap'].includes(type) || !topicTitle) {
+  if (!['flashcards', 'summary', 'mindmap', 'flowchart'].includes(effectiveType) || !topicTitle) {
     res.status(400).json({
       ok: false,
       code: 'INVALID_REQUEST',
@@ -683,7 +1063,7 @@ app.post('/api/revision/generate', async (req: Request, res: Response) => {
   }
 
   try {
-    if (type === 'flashcards') {
+    if (effectiveType === 'flashcards') {
       const schema = {
         type: 'object',
         properties: {
@@ -724,7 +1104,7 @@ app.post('/api/revision/generate', async (req: Request, res: Response) => {
       return;
     }
 
-    if (type === 'summary') {
+    if (effectiveType === 'summary') {
       const schema = {
         type: 'object',
         properties: {
@@ -774,52 +1154,96 @@ app.post('/api/revision/generate', async (req: Request, res: Response) => {
       return;
     }
 
+    if (effectiveType === 'flowchart') {
+      const schema = {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          nodes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                label: { type: 'string' },
+                type: { type: 'string', enum: ['start', 'process', 'decision', 'end'] },
+              },
+              required: ['id', 'label', 'type'],
+            },
+          },
+          edges: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                from: { type: 'string' },
+                to: { type: 'string' },
+                label: { type: 'string' },
+              },
+              required: ['from', 'to'],
+            },
+          },
+        },
+        required: ['title', 'nodes', 'edges'],
+      };
+
+      const interaction = await ai.interactions.create({
+        model: MODEL_NAME,
+        input: `Create a crisp exam-revision flowchart JSON for "${topicTitle}" in "${subjectTitle}" (video: "${videoTitle}").
+Rules:
+- Max 10 clear nodes (ids like n1, n2, n3).
+- Exactly 1 "start" node and at least 1 "end" node; include 1-2 "decision" nodes if the topic has branching logic/conditions.
+- Every label must be plain 2-5 word academic text without quotes, brackets, or Mermaid syntax.
+- Edges connect node ids sequentially in logical/algorithmic order with optional short branch labels (e.g., Yes, No, Safe).`,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+        response_format: { type: 'text', mime_type: 'application/json', schema },
+      });
+
+      const parsed = parseModelJson<unknown>(interaction.output_text, null);
+      const flowchart = normalizeFlowchartDiagram(parsed, topicTitle);
+      res.json({ ok: true, diagramType: 'flowchart', flowchart });
+      return;
+    }
+
+    // Structured Mind Map JSON ({ title, branches: [{ label, subtopics[] }] })
     const schema = {
       type: 'object',
       properties: {
-        id: { type: 'string' },
-        label: { type: 'string' },
-        children: {
+        title: { type: 'string' },
+        branches: {
           type: 'array',
           items: {
             type: 'object',
             properties: {
-              id: { type: 'string' },
               label: { type: 'string' },
-              note: { type: 'string' },
-              children: {
+              subtopics: {
                 type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    id: { type: 'string' },
-                    label: { type: 'string' },
-                  },
-                  required: ['id', 'label'],
-                },
+                items: { type: 'string' },
               },
             },
-            required: ['id', 'label', 'children'],
+            required: ['label', 'subtopics'],
           },
         },
       },
-      required: ['id', 'label', 'children'],
+      required: ['title', 'branches'],
     };
 
     const interaction = await ai.interactions.create({
       model: MODEL_NAME,
-      input: `Create a structured hierarchical mind map for "${topicTitle}" in "${subjectTitle}" (video: "${videoTitle}"). Return 1 concise root label, 3-4 primary concept branches, and 2-3 crisp leaf concepts per branch.`,
+      input: `Create a crisp concept mind map JSON for "${topicTitle}" in "${subjectTitle}" (video: "${videoTitle}").
+Rules:
+- Return title (2-5 words) and up to 5 main branches.
+- Each branch has up to 4 concise subtopics.
+- Keep every node strictly 2-5 words in plain English without quotes, parentheses, or Mermaid syntax.`,
       generation_config: { thinking_level: 'minimal' },
       store: false,
       response_format: { type: 'text', mime_type: 'application/json', schema },
     });
 
-    const data = parseModelJson<MindMapNode>(interaction.output_text, {
-      id: 'root',
-      label: topicTitle,
-      children: [],
-    });
-    res.json({ ok: true, mindMap: data });
+    const parsed = parseModelJson<unknown>(interaction.output_text, null);
+    const mindMap = normalizeMindMapDiagram(parsed, topicTitle);
+    res.json({ ok: true, diagramType: 'mindmap', mindMap });
   } catch (error) {
     const formatted = formatUpstreamError(error, 'Gemini');
     res.status(formatted.status).json(formatted);

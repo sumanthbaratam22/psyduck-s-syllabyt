@@ -16,6 +16,8 @@ import {
 import { db, handleFirestoreError, OperationType } from './firebase';
 import type {
   FlashcardItem,
+  FlowchartDiagram,
+  MindMapDiagram,
   MindMapNode,
   PlaylistRecord,
   PlaylistTopicItem,
@@ -23,8 +25,10 @@ import type {
   StudyMode,
   SummaryContent,
   SyllabusStructure,
+  TimestampSource,
   TopicCacheEntry,
   UserProfile,
+  VideoTimestampInfo,
   VideoVoteAggregate,
 } from '../types';
 import { buildSyllabusCacheKey, buildTopicCacheKey, makeTopicId, normalizeText } from '../utils/studyLogic';
@@ -129,6 +133,12 @@ export async function lookupTopicCache(cacheKey: string): Promise<TopicCacheEntr
       longFormVideo: data.longFormVideo || null,
       backupVideos: Array.isArray(data.backupVideos) ? data.backupVideos : [],
       cheatCard: data.cheatCard,
+      ...(typeof data.startSeconds === 'number' ? { startSeconds: data.startSeconds } : {}),
+      ...(data.endSeconds === null || typeof data.endSeconds === 'number' ? { endSeconds: data.endSeconds } : {}),
+      ...(typeof data.timestampSource === 'string'
+        ? { timestampSource: data.timestampSource as TimestampSource }
+        : {}),
+      ...(typeof data.timestampSummary === 'string' ? { timestampSummary: data.timestampSummary } : {}),
       source: 'cache',
       updatedAtMs: data.updatedAt?.toMillis?.() ?? Date.now(),
     };
@@ -140,6 +150,14 @@ export async function lookupTopicCache(cacheKey: string): Promise<TopicCacheEntr
 export async function saveTopicCacheEntry(entry: TopicCacheEntry, uid: string): Promise<void> {
   const path = `topicCache/${entry.cacheKey}`;
   try {
+    const startSecs =
+      typeof entry.startSeconds === 'number' && Number.isFinite(entry.startSeconds) && entry.startSeconds >= 0
+        ? Math.min(86400, Math.floor(entry.startSeconds))
+        : 0;
+    const endSecs =
+      typeof entry.endSeconds === 'number' && Number.isFinite(entry.endSeconds) && entry.endSeconds > startSecs
+        ? Math.min(86400, Math.floor(entry.endSeconds))
+        : null;
     await setDoc(doc(db, 'topicCache', entry.cacheKey), {
       cacheKey: entry.cacheKey,
       normalizedTopic: entry.normalizedTopic.slice(0, 120),
@@ -151,6 +169,10 @@ export async function saveTopicCacheEntry(entry: TopicCacheEntry, uid: string): 
       ...(entry.longFormVideo ? { longFormVideo: entry.longFormVideo } : {}),
       backupVideos: entry.backupVideos.slice(0, 5),
       cheatCard: entry.cheatCard,
+      startSeconds: startSecs,
+      endSeconds: endSecs,
+      timestampSource: entry.timestampSource || 'full',
+      ...(entry.timestampSummary ? { timestampSummary: entry.timestampSummary.slice(0, 200) } : {}),
       source: entry.source,
       createdBy: uid,
       createdAt: serverTimestamp(),
@@ -159,6 +181,32 @@ export async function saveTopicCacheEntry(entry: TopicCacheEntry, uid: string): 
   } catch (err) {
     // Non-fatal if cache entry already exists concurrently
     console.warn('Topic cache write skipped:', path, err instanceof Error ? err.message : err);
+  }
+}
+
+export async function updateTopicCacheTimestamps(
+  cacheKey: string,
+  info: VideoTimestampInfo
+): Promise<void> {
+  const path = `topicCache/${cacheKey}`;
+  try {
+    const startSeconds = Math.max(0, Math.min(86400, Math.floor(info.startSeconds || 0)));
+    const endSeconds =
+      info.endSeconds !== null &&
+      typeof info.endSeconds === 'number' &&
+      Number.isFinite(info.endSeconds) &&
+      info.endSeconds > startSeconds
+        ? Math.min(86400, Math.floor(info.endSeconds))
+        : null;
+    await updateDoc(doc(db, 'topicCache', cacheKey), {
+      startSeconds,
+      endSeconds,
+      timestampSource: info.timestampSource,
+      ...(info.timestampSummary ? { timestampSummary: info.timestampSummary.slice(0, 200) } : {}),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Timestamp cache update skipped:', path, err instanceof Error ? err.message : err);
   }
 }
 
@@ -465,6 +513,7 @@ export async function fetchRevisionCache(cacheKey: string): Promise<RevisionCach
       flashcards: data.flashcards,
       summary: data.summary,
       mindMap: data.mindMap,
+      flowchart: data.flowchart,
       updatedAtMs: data.updatedAt?.toMillis?.() ?? Date.now(),
     };
   } catch {
@@ -480,7 +529,8 @@ export async function saveRevisionCacheField(
   patch: {
     flashcards?: FlashcardItem[];
     summary?: SummaryContent;
-    mindMap?: MindMapNode;
+    mindMap?: MindMapDiagram | MindMapNode;
+    flowchart?: FlowchartDiagram;
   }
 ): Promise<void> {
   const ref = doc(db, 'revisionCache', cacheKey);
@@ -494,6 +544,7 @@ export async function saveRevisionCacheField(
         ...(patch.flashcards ? { flashcards: patch.flashcards } : {}),
         ...(patch.summary ? { summary: patch.summary } : {}),
         ...(patch.mindMap ? { mindMap: patch.mindMap } : {}),
+        ...(patch.flowchart ? { flowchart: patch.flowchart } : {}),
         createdBy: uid,
         updatedAt: serverTimestamp(),
       });

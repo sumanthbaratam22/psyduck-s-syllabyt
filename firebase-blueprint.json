@@ -34,6 +34,10 @@
         "longFormVideo": { "type": "object" },
         "backupVideos": { "type": "array" },
         "cheatCard": { "type": "object" },
+        "startSeconds": { "type": "integer" },
+        "endSeconds": { "type": "integer" },
+        "timestampSource": { "type": "string", "enum": ["chapters", "transcript", "community", "full"] },
+        "timestampSummary": { "type": "string", "maxLength": 200 },
         "source": { "type": "string", "enum": ["youtube", "cache", "curated-fallback"] },
         "createdBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -133,6 +137,7 @@
         "flashcards": { "type": "array" },
         "summary": { "type": "object" },
         "mindMap": { "type": "object" },
+        "flowchart": { "type": "object" },
         "createdBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

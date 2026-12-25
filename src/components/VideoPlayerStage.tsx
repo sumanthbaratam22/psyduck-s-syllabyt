@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeftRight,
   ArrowRight,
   BookOpen,
   CheckCircle2,
@@ -14,6 +15,7 @@ import {
   RotateCcw,
   ThumbsDown,
   ThumbsUp,
+  X,
   Zap,
 } from 'lucide-react';
 import type {
@@ -22,6 +24,7 @@ import type {
   VideoVoteAggregate,
 } from '../types';
 import {
+  buildTopSwapCandidates,
   buildYoutubeEmbedUrl,
   formatSkippedDuration,
   formatTimestamp,
@@ -40,12 +43,14 @@ interface VideoPlayerStageProps {
   resolvingTimestamps?: boolean;
   votesByVideoId: Record<string, VideoVoteAggregate>;
   excludedVideoIds?: string[];
+  selectedVideoId?: string | null;
   onChangeMode: (mode: StudyMode) => void;
   onForceLongForm: (forced: boolean) => void;
   onToggleComplete: () => void;
   onNextTopic: () => void;
   onVote: (videoId: string, vote: 'like' | 'dislike') => void;
   onReportWrongLanguage?: (videoId: string, detectedLanguage?: string) => void;
+  onSelectSwapVideo?: (videoId: string) => void;
   onPinTopicStart: (startSeconds: number) => Promise<void>;
   onOpenCreate: () => void;
 }
@@ -60,17 +65,20 @@ export function VideoPlayerStage({
   resolvingTimestamps = false,
   votesByVideoId,
   excludedVideoIds = [],
+  selectedVideoId = null,
   onChangeMode,
   onForceLongForm,
   onToggleComplete,
   onNextTopic,
   onVote,
   onReportWrongLanguage,
+  onSelectSwapVideo,
   onPinTopicStart,
   onOpenCreate,
 }: VideoPlayerStageProps) {
   const [watchFullOverride, setWatchFullOverride] = useState(false);
   const [showPinForm, setShowPinForm] = useState(false);
+  const [showSwapDrawer, setShowSwapDrawer] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
   const [savingPin, setSavingPin] = useState(false);
@@ -79,6 +87,7 @@ export function VideoPlayerStage({
   useEffect(() => {
     setWatchFullOverride(false);
     setShowPinForm(false);
+    setShowSwapDrawer(false);
     setPinInput(topic?.startSeconds && topic.startSeconds > 0 ? formatTimestamp(topic.startSeconds) : '');
     setPinError('');
   }, [topic?.topicId, studyMode, forceLongForm]);
@@ -104,7 +113,16 @@ export function VideoPlayerStage({
     );
   }
 
-  const resolved = resolveTopicPlayback(topic, studyMode, votesByVideoId, forceLongForm, excludedVideoIds);
+  const resolved = resolveTopicPlayback(
+    topic,
+    studyMode,
+    votesByVideoId,
+    forceLongForm,
+    excludedVideoIds,
+    selectedVideoId
+  );
+  const swapCandidates = buildTopSwapCandidates(topic, votesByVideoId, excludedVideoIds);
+  const canSwap = swapCandidates.length > 1 && Boolean(onSelectSwapVideo);
   const video = resolved.video;
   const isEnglishFallback =
     video?.languageMatch === 'english_fallback' || topic.languageMatch === 'english_fallback';
@@ -283,7 +301,17 @@ export function VideoPlayerStage({
                   Ready lecture: <span className="font-medium text-[#0F172A]">{topic.longFormVideo.title}</span>{' '}
                   <span className="tabular-nums text-[#64748B]">({topic.longFormVideo.durationFormatted})</span>
                 </span>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {canSwap && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSwapDrawer((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#E2E8F0] bg-white text-[#475569] hover:border-[#4338CA] hover:text-[#4338CA] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <ArrowLeftRight className="w-3.5 h-3.5" />
+                      Try another video
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onToggleComplete}
@@ -535,6 +563,22 @@ export function VideoPlayerStage({
                     Wrong Language?
                   </button>
                 )}
+                {canSwap && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSwapDrawer((prev) => !prev)}
+                    aria-expanded={showSwapDrawer}
+                    aria-label="Open swap video drawer with top ranked cached alternatives"
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                      showSwapDrawer
+                        ? 'bg-indigo-50 border-indigo-300 text-[#4338CA]'
+                        : 'bg-white border-[#E2E8F0] text-[#475569] hover:border-[#4338CA] hover:text-[#4338CA]'
+                    }`}
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                    Try another video ({swapCandidates.length})
+                  </button>
+                )}
                 {forceLongForm && studyMode === 'exam' && (
                   <button
                     type="button"
@@ -580,6 +624,95 @@ export function VideoPlayerStage({
           <p className="text-sm text-[#475569]">
             Use the 60-Second Cheat Card or AI Study Tools on the right to revise this concept.
           </p>
+        </div>
+      )}
+
+      {/* Expandable Swap Video (Top 5) Drawer — 0 API calls */}
+      {showSwapDrawer && canSwap && onSelectSwapVideo && (
+        <div
+          className="bg-white border border-[#E2E8F0] rounded-2xl overflow-hidden shadow-xs"
+          role="region"
+          aria-label="Swap video top ranked alternatives"
+        >
+          <div className="px-5 py-3.5 bg-[#F8FAFC] border-b border-[#E2E8F0] flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h3 className="font-heading text-sm font-semibold text-[#0F172A]">
+                Swap Video (Top {swapCandidates.length})
+              </h3>
+              <p className="text-xs text-[#475569]">
+                Cached high-quality alternatives ranked by views and confidence-weighted likes. Switches instantly.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSwapDrawer(false)}
+              aria-label="Close swap video drawer"
+              className="p-1.5 text-[#475569] hover:text-[#0F172A] hover:bg-[#E2E8F0]/60 rounded-lg cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="divide-y divide-[#E2E8F0]">
+            {swapCandidates.map((cand, idx) => {
+              const isActive = video?.videoId === cand.videoId && !resolved.fallbackToLongFormCard;
+              return (
+                <button
+                  key={cand.videoId}
+                  type="button"
+                  onClick={() => {
+                    onSelectSwapVideo(cand.videoId);
+                    setShowSwapDrawer(false);
+                  }}
+                  className={`w-full px-4 py-3 text-left flex items-center gap-3.5 transition-colors cursor-pointer ${
+                    isActive ? 'bg-indigo-50/70' : 'hover:bg-[#F8FAFC]'
+                  }`}
+                >
+                  <div className="relative w-28 aspect-video rounded-lg overflow-hidden bg-[#0F172A] shrink-0">
+                    <img
+                      src={cand.thumbnailUrl}
+                      alt={cand.title}
+                      className="w-full h-full object-cover"
+                      loading="lazy"
+                    />
+                    <span className="absolute bottom-1 right-1 px-1.5 py-0.5 bg-[#0F172A]/85 text-white text-[10px] font-mono tabular-nums rounded">
+                      {cand.durationFormatted}
+                    </span>
+                  </div>
+
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="font-mono font-semibold text-[#475569] tabular-nums">#{idx + 1}</span>
+                      {isActive && (
+                        <span className="text-[#4338CA] font-semibold">Playing now</span>
+                      )}
+                      {cand.isVerifiedShort && (
+                        <span className="text-[#B45309] font-medium">Short</span>
+                      )}
+                      {!cand.isVerifiedShort && cand.durationSeconds <= 300 && (
+                        <span className="text-[#B45309] font-medium">Quick</span>
+                      )}
+                    </div>
+                    <p className="text-sm font-medium text-[#0F172A] line-clamp-1">{cand.title}</p>
+                    <p className="text-xs text-[#475569] truncate tabular-nums">
+                      {cand.channelTitle} · {formatViewCount(cand.viewCount)}
+                      {typeof cand.likeCount === 'number' && cand.likeCount > 0
+                        ? ` · ${cand.likeCount.toLocaleString()} likes`
+                        : ''}
+                    </p>
+                  </div>
+
+                  <span
+                    className={`text-xs font-semibold shrink-0 whitespace-nowrap ${
+                      isActive ? 'text-[#4338CA]' : 'text-[#475569]'
+                    }`}
+                  >
+                    {isActive ? 'Active' : 'Play'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 

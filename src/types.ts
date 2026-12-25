@@ -86,6 +86,8 @@ export interface VideoCandidate {
   durationSeconds: number;
   durationFormatted: string;
   viewCount: number;
+  likeCount?: number;
+  popularityScore?: number;
   descriptionSnippet: string;
   isVerifiedShort?: boolean;
   publishedAt?: string;

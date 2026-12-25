@@ -9,10 +9,12 @@ import { GoogleGenAI } from '@google/genai';
 import {
   buildLanguageSearchQuery,
   buildTopicCacheKey,
+  calculatePopularityScore,
   extractChaptersFromDescription,
   formatDuration,
   formatTimestamp,
   getLanguageIsoCode,
+  hasConflictingSubjectKeyword,
   isIndianRegionalLanguage,
   normalizeFlowchartDiagram,
   normalizeLanguageCode,
@@ -20,6 +22,8 @@ import {
   normalizePreferredLanguages,
   normalizeText,
   parseIsoDuration,
+  passesTier1ShortQualityFloor,
+  passesTier2QuickQualityFloor,
   sanitizeYoutubeVideoId,
   shouldHardRejectByAudioLanguage,
 } from '../src/utils/studyLogic.ts';
@@ -609,7 +613,7 @@ interface YoutubeRawSearchItem {
 interface YoutubeRawVideoItem {
   id?: string;
   contentDetails?: { duration?: string };
-  statistics?: { viewCount?: string };
+  statistics?: { viewCount?: string; likeCount?: string };
   snippet?: {
     title?: string;
     channelTitle?: string;
@@ -635,10 +639,12 @@ interface YoutubeLanguageFetchResult {
   candidates: VideoCandidateWithDescription[];
   englishFallbackCandidates: VideoCandidateWithDescription[];
   hardRejectedCount: number;
+  conflictRejectedCount: number;
 }
 
 async function fetchYoutubeCandidates(
   topic: string,
+  subjectTitle: string,
   preferredLanguages: string[],
   studyMode: StudyMode,
   youtubeKey: string
@@ -652,7 +658,7 @@ async function fetchYoutubeCandidates(
   const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
   searchUrl.searchParams.set('part', 'snippet');
   searchUrl.searchParams.set('type', 'video');
-  searchUrl.searchParams.set('maxResults', '15');
+  searchUrl.searchParams.set('maxResults', '25');
   searchUrl.searchParams.set('safeSearch', 'strict');
   searchUrl.searchParams.set('relevanceLanguage', primaryCode);
   if (isIndianRegionalLanguage(primaryCode) || normalizedLangs.some((l) => isIndianRegionalLanguage(l))) {
@@ -672,7 +678,7 @@ async function fetchYoutubeCandidates(
     .filter(Boolean);
 
   if (videoIds.length === 0) {
-    return { candidates: [], englishFallbackCandidates: [], hardRejectedCount: 0 };
+    return { candidates: [], englishFallbackCandidates: [], hardRejectedCount: 0, conflictRejectedCount: 0 };
   }
 
   // Batched videos.list call (0 extra quota) inspecting snippet.defaultAudioLanguage & defaultLanguage
@@ -691,12 +697,20 @@ async function fetchYoutubeCandidates(
   const candidates: VideoCandidateWithDescription[] = [];
   const englishFallbackCandidates: VideoCandidateWithDescription[] = [];
   let hardRejectedCount = 0;
+  let conflictRejectedCount = 0;
 
   for (const item of videosData.items || []) {
     const videoId = sanitizeYoutubeVideoId(item.id || '');
     if (!videoId) continue;
     const durationSeconds = parseIsoDuration(item.contentDetails?.duration || '');
     if (durationSeconds < 30) continue;
+
+    const title = (item.snippet?.title || 'Untitled Lecture').slice(0, 180);
+    // Reject videos teaching a conflicting programming language/subject (e.g., C++/Java/Python when subject is C Programming)
+    if (hasConflictingSubjectKeyword(title, subjectTitle, topic)) {
+      conflictRejectedCount += 1;
+      continue;
+    }
 
     const fullDescription = String(item.snippet?.description || '');
     const defaultAudioLanguage = normalizeLanguageCode(item.snippet?.defaultAudioLanguage) || undefined;
@@ -710,14 +724,20 @@ async function fetchYoutubeCandidates(
       item.snippet?.thumbnails?.default?.url ||
       `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
+    const viewCount = Number(item.statistics?.viewCount || 0) || 0;
+    const likeCount = Number(item.statistics?.likeCount || 0) || 0;
+    const popularityScore = calculatePopularityScore(viewCount, likeCount);
+
     const candidate: VideoCandidateWithDescription = {
       videoId,
-      title: (item.snippet?.title || 'Untitled Lecture').slice(0, 180),
+      title,
       channelTitle: (item.snippet?.channelTitle || 'YouTube Educator').slice(0, 100),
       thumbnailUrl,
       durationSeconds,
       durationFormatted: formatDuration(durationSeconds),
-      viewCount: Number(item.statistics?.viewCount || 0) || 0,
+      viewCount,
+      likeCount,
+      popularityScore,
       descriptionSnippet: fullDescription.slice(0, 300),
       publishedAt: item.snippet?.publishedAt,
       ...(defaultAudioLanguage ? { defaultAudioLanguage } : {}),
@@ -739,17 +759,23 @@ async function fetchYoutubeCandidates(
     candidates.push(candidate);
   }
 
+  // Sort by confidence-weighted popularityScore descending so Gemini and fallbacks prioritize high-quality lectures
+  candidates.sort((a, b) => (b.popularityScore || 0) - (a.popularityScore || 0));
+  englishFallbackCandidates.sort((a, b) => (b.popularityScore || 0) - (a.popularityScore || 0));
+
   console.log('[language-filter]', {
     topic,
+    subjectTitle,
     preferredLanguages: normalizedLangs,
     query,
     totalFetched: (videosData.items || []).length,
     afterHardFilter: candidates.length,
     hardRejectedCount,
+    conflictRejectedCount,
     englishFallbackPool: englishFallbackCandidates.length,
   });
 
-  return { candidates, englishFallbackCandidates, hardRejectedCount };
+  return { candidates, englishFallbackCandidates, hardRejectedCount, conflictRejectedCount };
 }
 
 function stripFullDescription(
@@ -977,12 +1003,8 @@ app.post('/api/youtube/curate-topic', async (req: Request, res: Response) => {
   }
 
   try {
-    const { candidates, englishFallbackCandidates, hardRejectedCount } = await fetchYoutubeCandidates(
-      topic,
-      preferredLanguages,
-      studyMode,
-      youtubeKey
-    );
+    const { candidates, englishFallbackCandidates, hardRejectedCount, conflictRejectedCount } =
+      await fetchYoutubeCandidates(topic, subjectTitle, preferredLanguages, studyMode, youtubeKey);
 
     if (candidates.length === 0 && englishFallbackCandidates.length === 0) {
       res.status(404).json({
@@ -1021,6 +1043,8 @@ app.post('/api/youtube/curate-topic', async (req: Request, res: Response) => {
         channelTitle: c.channelTitle,
         durationSeconds: c.durationSeconds,
         viewCount: c.viewCount,
+        likeCount: c.likeCount ?? 0,
+        popularityScore: c.popularityScore ?? 0,
         defaultAudioLanguage: c.defaultAudioLanguage || null,
         defaultLanguage: c.defaultLanguage || null,
         tags: c.tags,
@@ -1031,7 +1055,7 @@ app.post('/api/youtube/curate-topic', async (req: Request, res: Response) => {
 User's preferred spoken language(s): ${JSON.stringify(preferredLanguages)} (ISO codes: ${Array.from(preferredCodes).join(', ')}).
 ${englishOnlyRequested ? 'IMPORTANT: The user requested ENGLISH ONLY.' : ''}
 
-STRICT LANGUAGE VERIFICATION RULES (DO NOT VIOLATE):
+STRICT LANGUAGE & QUALITY VERIFICATION RULES (DO NOT VIOLATE):
 1. Determine the ACTUAL SPOKEN LANGUAGE of EVERY candidate video using:
    - title cues (e.g., "in Telugu", "in Hindi", "Tamil", "Kannada", "Malayalam", "Marathi", "Bengali")
    - native scripts (Devanagari, Telugu, Tamil, Kannada, Malayalam, Bengali)
@@ -1039,18 +1063,21 @@ STRICT LANGUAGE VERIFICATION RULES (DO NOT VIOLATE):
    - channel names, description text, tags, and defaultAudioLanguage.
 2. Remember: Indian educational videos often have English titles even when taught in Hindi, Telugu, or Tamil!${englishOnlyRequested ? ' Since the user requested English ONLY, REJECT any video with Hinglish/Tenglish/Tanglish cues, native scripts, or regional-language channel names.' : ''}
 3. STRICTLY REJECT any video whose detected spoken language is NOT in ${JSON.stringify(preferredLanguages)} — even if it has much higher views or likes. Add rejected video IDs to rejectedVideoIds.
-4. Also filter OUT clickbait, memes, music videos, unrelated vlogs, and spam.
-5. ${
+4. STRICTLY REJECT off-subject videos or conflicting programming languages (e.g., reject C++/Java/Python lectures when the subject is "C Programming"), clickbait, memes, music videos, unrelated vlogs, and spam.
+5. Prefer videos with higher confidence-weighted popularityScore and meaningful viewCount/likeCount over obscure low-view uploads.
+   - For shortVideoId: MUST have viewCount >= 3000 AND likeCount >= 50. Otherwise return "".
+   - For under5VideoId: MUST have durationSeconds between 60 and 300 AND viewCount >= 5000. Otherwise return "".
+6. ${
         allowEnglishFallback
           ? `Only if ZERO candidates strictly match ${JSON.stringify(preferredLanguages)}, you may choose a verified English educational lecture and set languageMatch to "english_fallback" and detectedLanguage to "English".`
           : `If ZERO candidates strictly match ${JSON.stringify(preferredLanguages)}, return empty strings for shortVideoId, under5VideoId, longFormVideoId, empty backupVideoIds, and set languageMatch to "none".`
       }
-6. Return:
-   - shortVideoId: best verified matching educational explainer 45–180s (or "").
-   - under5VideoId: best verified matching explainer <= 300s (or "").
+7. Return:
+   - shortVideoId: best verified matching educational Short (<= 180s, viewCount >= 3000, likeCount >= 50) or "".
+   - under5VideoId: best verified matching explainer (60–300s, viewCount >= 5000) or "".
    - longFormVideoId: best verified matching in-depth lecture > 300s (or best matching overall, or "").
-   - backupVideoIds: up to 2 OTHER verified matching lecture IDs (different from longFormVideoId) strictly in ${JSON.stringify(preferredLanguages)}.
-   - rejectedVideoIds: all video IDs rejected for wrong spoken language or non-educational content.
+   - backupVideoIds: up to 5 OTHER verified matching high-quality lecture IDs ranked best-first strictly in ${JSON.stringify(preferredLanguages)}.
+   - rejectedVideoIds: all video IDs rejected for wrong spoken language, conflicting subject/language, or non-educational content.
    - detectedLanguage: actual spoken language name of the chosen primary video (e.g., "Telugu", "English", "Hindi", or "Unknown").
    - languageMatch: "exact" if spoken language is in ${JSON.stringify(preferredLanguages)}, "english_fallback" if falling back to verified English, else "none".
    - isDerivationHeavy: true if topic relies heavily on multi-step mathematical derivations/proofs/numericals.
@@ -1124,7 +1151,7 @@ ${JSON.stringify(compactCandidates)}`;
       shortVideoId = decision.shortVideoId || '';
       under5VideoId = decision.under5VideoId || '';
       longFormVideoId = decision.longFormVideoId || '';
-      backupIds = Array.isArray(decision.backupVideoIds) ? decision.backupVideoIds.slice(0, 2) : [];
+      backupIds = Array.isArray(decision.backupVideoIds) ? decision.backupVideoIds.slice(0, 5) : [];
       rejectedIds = new Set(Array.isArray(decision.rejectedVideoIds) ? decision.rejectedVideoIds : []);
       detectedLanguage = typeof decision.detectedLanguage === 'string' ? decision.detectedLanguage.trim().slice(0, 60) : '';
       languageMatch =
@@ -1155,7 +1182,7 @@ ${JSON.stringify(compactCandidates)}`;
         shortVideoId = fbDecision.shortVideoId || '';
         under5VideoId = fbDecision.under5VideoId || '';
         longFormVideoId = fbDecision.longFormVideoId || '';
-        backupIds = Array.isArray(fbDecision.backupVideoIds) ? fbDecision.backupVideoIds.slice(0, 2) : [];
+        backupIds = Array.isArray(fbDecision.backupVideoIds) ? fbDecision.backupVideoIds.slice(0, 5) : [];
         rejectedIds = new Set(Array.isArray(fbDecision.rejectedVideoIds) ? fbDecision.rejectedVideoIds : []);
         detectedLanguage = 'English';
         languageMatch = longFormVideoId || under5VideoId || shortVideoId ? 'english_fallback' : 'none';
@@ -1193,45 +1220,87 @@ ${JSON.stringify(compactCandidates)}`;
     let backupWithDesc: VideoCandidateWithDescription[] = [];
 
     if (languageMatch !== 'none') {
-      shortVideoWithDesc =
+      // Rank allowed pool by confidence-weighted popularityScore descending
+      const rankedAllowed = [...allowedPool].sort(
+        (a, b) => (b.popularityScore || 0) - (a.popularityScore || 0)
+      );
+
+      // Tier 1 Hard Quality Floor: Shorts MUST have viewCount >= 3000 AND likeCount >= 50
+      const shortCandidate =
         (shortVideoId && !rejectedIds.has(shortVideoId) ? byId.get(shortVideoId) : undefined) ||
+        rankedAllowed.find(
+          (c) =>
+            c.durationSeconds >= 45 &&
+            c.durationSeconds <= 180 &&
+            passesTier1ShortQualityFloor(c)
+        ) ||
         null;
-      if (shortVideoWithDesc && shortVideoWithDesc.durationSeconds >= 45 && shortVideoWithDesc.durationSeconds <= 180) {
-        const verified = await verifyYoutubeShortHead(shortVideoWithDesc.videoId);
-        shortVideoWithDesc = verified ? { ...shortVideoWithDesc, isVerifiedShort: true } : null;
+
+      if (
+        shortCandidate &&
+        shortCandidate.durationSeconds >= 45 &&
+        shortCandidate.durationSeconds <= 180 &&
+        passesTier1ShortQualityFloor(shortCandidate)
+      ) {
+        const verified = await verifyYoutubeShortHead(shortCandidate.videoId);
+        shortVideoWithDesc = verified ? { ...shortCandidate, isVerifiedShort: true } : null;
       } else {
         shortVideoWithDesc = null;
       }
 
-      under5WithDesc =
+      // Tier 2 Hard Quality Floor: 1-5 min quick explainers MUST have viewCount >= 5000
+      const under5Candidate =
         (under5VideoId && !rejectedIds.has(under5VideoId) ? byId.get(under5VideoId) : undefined) ||
+        rankedAllowed.find(
+          (c) =>
+            c.durationSeconds >= 60 &&
+            c.durationSeconds <= 300 &&
+            passesTier2QuickQualityFloor(c)
+        ) ||
         null;
+      under5WithDesc =
+        under5Candidate &&
+        under5Candidate.durationSeconds >= 60 &&
+        under5Candidate.durationSeconds <= 300 &&
+        passesTier2QuickQualityFloor(under5Candidate)
+          ? under5Candidate
+          : null;
 
+      // Tier 3 / Self-Study: Best ranked long-form lecture (> 300s), falling back to highest-scored allowed video
+      const geminiLong =
+        longFormVideoId && !rejectedIds.has(longFormVideoId) ? byId.get(longFormVideoId) : undefined;
       longFormWithDesc =
-        (longFormVideoId && !rejectedIds.has(longFormVideoId) ? byId.get(longFormVideoId) : undefined) ||
-        (!ai ? [...allowedPool].sort((a, b) => b.durationSeconds - a.durationSeconds)[0] : undefined) ||
+        (geminiLong && geminiLong.viewCount >= 1000 ? geminiLong : undefined) ||
+        rankedAllowed.find((c) => c.durationSeconds > 300) ||
+        geminiLong ||
+        rankedAllowed[0] ||
         null;
 
-      // Only fill backups from candidates Gemini explicitly picked or passed strict metadata match
-      backupWithDesc = backupIds
-        .filter((id) => !rejectedIds.has(id))
-        .map((id) => byId.get(id))
-        .filter((v): v is VideoCandidateWithDescription => Boolean(v) && v?.videoId !== longFormWithDesc?.videoId)
-        .slice(0, 2);
+      // Cache Top 5 ranked unique videos in backupVideos for instant zero-quota "Swap Video (Top 5)" drawer
+      const seenSwapIds = new Set<string>();
+      const pushBackup = (cand: VideoCandidateWithDescription | undefined | null) => {
+        if (!cand || rejectedIds.has(cand.videoId) || seenSwapIds.has(cand.videoId)) return;
+        if (cand.durationSeconds < 180 && !passesTier1ShortQualityFloor(cand)) return;
+        seenSwapIds.add(cand.videoId);
+        backupWithDesc.push(cand);
+      };
 
-      if (backupWithDesc.length < 2 && languageMatch === 'exact') {
-        for (const c of allowedPool) {
-          if (
-            c.defaultAudioLanguage &&
-            preferredCodes.has(c.defaultAudioLanguage) &&
-            c.videoId !== longFormWithDesc?.videoId &&
-            !backupWithDesc.some((b) => b.videoId === c.videoId)
-          ) {
-            backupWithDesc.push(c);
-            if (backupWithDesc.length >= 2) break;
-          }
-        }
+      pushBackup(longFormWithDesc);
+      for (const id of backupIds) {
+        if (backupWithDesc.length >= 5) break;
+        pushBackup(byId.get(id));
       }
+      pushBackup(under5WithDesc);
+      pushBackup(shortVideoWithDesc);
+      for (const c of rankedAllowed) {
+        if (backupWithDesc.length >= 5) break;
+        if (c.defaultAudioLanguage && !preferredCodes.has(c.defaultAudioLanguage) && languageMatch === 'exact') {
+          continue;
+        }
+        if (c.viewCount < 1000 && rankedAllowed.some((alt) => alt.viewCount >= 1000)) continue;
+        pushBackup(c);
+      }
+      backupWithDesc = backupWithDesc.slice(0, 5);
     }
 
     // Run 3-tier timestamp waterfall on the primary long-form lecture (never throws)
@@ -1251,13 +1320,28 @@ ${JSON.stringify(compactCandidates)}`;
 
     console.log('[language-gate-result]', {
       topic,
+      subjectTitle,
       cacheKey,
       preferredLanguages,
       languageMatch,
       detectedLanguage,
       hardRejectedCount,
+      conflictRejectedCount,
       geminiRejectedCount: rejectedIds.size,
-      selectedLongForm: longFormWithDesc?.videoId || null,
+      selectedShort: shortVideoWithDesc
+        ? { id: shortVideoWithDesc.videoId, views: shortVideoWithDesc.viewCount, likes: shortVideoWithDesc.likeCount }
+        : null,
+      selectedUnder5: under5WithDesc
+        ? { id: under5WithDesc.videoId, views: under5WithDesc.viewCount, likes: under5WithDesc.likeCount }
+        : null,
+      selectedLongForm: longFormWithDesc
+        ? {
+            id: longFormWithDesc.videoId,
+            views: longFormWithDesc.viewCount,
+            likes: longFormWithDesc.likeCount,
+            score: longFormWithDesc.popularityScore,
+          }
+        : null,
       backupCount: backupWithDesc.length,
     });
 

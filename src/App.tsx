@@ -92,6 +92,7 @@ export default function App() {
   } | null>(null);
   const [votesByVideoId, setVotesByVideoId] = useState<Record<string, VideoVoteAggregate>>({});
   const [flaggedVideoIdsByTopic, setFlaggedVideoIdsByTopic] = useState<Record<string, string[]>>({});
+  const [selectedVideoIdByTopic, setSelectedVideoIdByTopic] = useState<Record<string, string>>({});
   const [resolvingTimestamps, setResolvingTimestamps] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -221,7 +222,15 @@ export default function App() {
     }
 
     const excluded = flaggedVideoIdsByTopic[activeTopic.topicId] || [];
-    const playback = resolveTopicPlayback(activeTopic, studyMode, votesByVideoId, forceLongForm, excluded);
+    const selectedVid = selectedVideoIdByTopic[activeTopic.topicId] || null;
+    const playback = resolveTopicPlayback(
+      activeTopic,
+      studyMode,
+      votesByVideoId,
+      forceLongForm,
+      excluded,
+      selectedVid
+    );
     const shouldResolve =
       playback.activeTier === 'long-form' &&
       Boolean(activeTopic.longFormVideo) &&
@@ -655,6 +664,13 @@ export default function App() {
       ...prev,
       [activeTopic.topicId]: nextExcluded,
     }));
+    if (selectedVideoIdByTopic[activeTopic.topicId] === videoId) {
+      setSelectedVideoIdByTopic((prev) => {
+        const next = { ...prev };
+        delete next[activeTopic.topicId];
+        return next;
+      });
+    }
 
     const nextPlayback = resolveTopicPlayback(
       activeTopic,
@@ -799,8 +815,16 @@ export default function App() {
   }
 
   const activeExcludedVideoIds = activeTopic ? flaggedVideoIdsByTopic[activeTopic.topicId] || [] : [];
+  const activeSelectedVideoId = activeTopic ? selectedVideoIdByTopic[activeTopic.topicId] || null : null;
   const activePlayback = activeTopic
-    ? resolveTopicPlayback(activeTopic, studyMode, votesByVideoId, forceLongForm, activeExcludedVideoIds)
+    ? resolveTopicPlayback(
+        activeTopic,
+        studyMode,
+        votesByVideoId,
+        forceLongForm,
+        activeExcludedVideoIds,
+        activeSelectedVideoId
+      )
     : null;
 
   return (
@@ -990,6 +1014,7 @@ export default function App() {
                 resolvingTimestamps={resolvingTimestamps}
                 votesByVideoId={votesByVideoId}
                 excludedVideoIds={activeExcludedVideoIds}
+                selectedVideoId={activeSelectedVideoId}
                 onChangeMode={(m) => void handleChangeMode(m)}
                 onForceLongForm={setForceLongForm}
                 onToggleComplete={() => {
@@ -1003,6 +1028,11 @@ export default function App() {
                 }}
                 onVote={(vid, v) => void handleVote(vid, v)}
                 onReportWrongLanguage={(vid, lang) => void handleReportWrongLanguage(vid, lang)}
+                onSelectSwapVideo={(vid) => {
+                  if (!activeTopic) return;
+                  setSelectedVideoIdByTopic((prev) => ({ ...prev, [activeTopic.topicId]: vid }));
+                  notify('info', 'Switched video instantly from Top 5 cache.');
+                }}
                 onPinTopicStart={handlePinTopicStart}
                 onOpenCreate={() => setShowCreateModal(true)}
               />

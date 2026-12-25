@@ -200,6 +200,111 @@ export function formatViewCount(views: number): string {
   return `${views} views`;
 }
 
+export const TIER1_SHORT_MIN_VIEWS = 3000;
+export const TIER1_SHORT_MIN_LIKES = 50;
+export const TIER2_QUICK_MIN_VIEWS = 5000;
+
+/**
+ * Confidence-weighted popularity score that avoids the small-sample like-ratio trap.
+ * Formula: log10(viewCount + 1) * 0.6 + ((likeCount + 10) / (viewCount + 500)) * 40
+ */
+export function calculatePopularityScore(viewCount: number, likeCount = 0): number {
+  const safeViews = Math.max(0, Number.isFinite(viewCount) ? viewCount : 0);
+  const safeLikes = Math.max(0, Number.isFinite(likeCount) ? likeCount : 0);
+  const score = Math.log10(safeViews + 1) * 0.6 + ((safeLikes + 10) / (safeViews + 500)) * 40;
+  return Number(score.toFixed(4));
+}
+
+function getEffectivePopularityScore(video: VideoCandidate): number {
+  if (typeof video.popularityScore === 'number' && Number.isFinite(video.popularityScore)) {
+    return video.popularityScore;
+  }
+  return calculatePopularityScore(video.viewCount, video.likeCount ?? 0);
+}
+
+/**
+ * Tier 1 (Shorts) quality floor: viewCount >= 3000 AND likeCount >= 50 (when likeCount is known).
+ * Never allows sub-1,000-view (or sub-3,000-view) videos as Tier 1 Verified Educational Shorts.
+ */
+export function passesTier1ShortQualityFloor(video: VideoCandidate | null | undefined): boolean {
+  if (!video) return false;
+  if (!Number.isFinite(video.viewCount) || video.viewCount < TIER1_SHORT_MIN_VIEWS) return false;
+  if (typeof video.likeCount === 'number' && Number.isFinite(video.likeCount)) {
+    return video.likeCount >= TIER1_SHORT_MIN_LIKES;
+  }
+  return true;
+}
+
+/**
+ * Tier 2 (1-5 min quick explainers) quality floor: viewCount >= 5000.
+ */
+export function passesTier2QuickQualityFloor(video: VideoCandidate | null | undefined): boolean {
+  if (!video) return false;
+  return Number.isFinite(video.viewCount) && video.viewCount >= TIER2_QUICK_MIN_VIEWS;
+}
+
+const CONFLICT_LANGUAGE_PATTERNS: Array<{
+  key: string;
+  targetRegex: RegExp;
+  conflictTokens: string[];
+}> = [
+  {
+    key: 'c',
+    targetRegex: /(?:^|[^a-zA-Z0-9])c\s+(?:programming|language|lang)(?:$|[^a-zA-Z0-9])|(?:^|[^a-zA-Z0-9])ansi\s+c(?:$|[^a-zA-Z0-9])|^c$/i,
+    conflictTokens: ['c++', 'cpp', 'c#', 'csharp', 'c sharp', 'java', 'javascript', 'python', 'rust', 'golang', 'php', 'ruby', 'swift', 'kotlin'],
+  },
+  {
+    key: 'cpp',
+    targetRegex: /(?:^|[^a-zA-Z0-9])(?:c\+\+|cpp)(?:$|[^a-zA-Z0-9])/i,
+    conflictTokens: ['c#', 'csharp', 'c sharp', 'java', 'javascript', 'python', 'php', 'ruby', 'swift', 'kotlin'],
+  },
+  {
+    key: 'java',
+    targetRegex: /(?:^|[^a-zA-Z0-9])java(?:$|[^a-zA-Z0-9])/i,
+    conflictTokens: ['javascript', 'python', 'c++', 'cpp', 'c#', 'csharp', 'c sharp', 'php', 'ruby', 'kotlin'],
+  },
+  {
+    key: 'javascript',
+    targetRegex: /(?:^|[^a-zA-Z0-9])(?:javascript|js)(?:$|[^a-zA-Z0-9])/i,
+    conflictTokens: ['python', 'c++', 'cpp', 'c#', 'csharp', 'php', 'ruby', 'java'],
+  },
+  {
+    key: 'python',
+    targetRegex: /(?:^|[^a-zA-Z0-9])python(?:$|[^a-zA-Z0-9])/i,
+    conflictTokens: ['javascript', 'c++', 'cpp', 'c#', 'csharp', 'php', 'ruby', 'java'],
+  },
+];
+
+function containsToken(haystack: string, token: string): boolean {
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-zA-Z0-9])${escaped}(?:$|[^a-zA-Z0-9])`, 'i').test(haystack);
+}
+
+/**
+ * Detect when a video title explicitly teaches a conflicting programming language/subject
+ * (e.g., rejects "C++", "Java", or "Python" when the subject is "C Programming").
+ */
+export function hasConflictingSubjectKeyword(
+  videoTitle: string,
+  subjectTitle = '',
+  topicTitle = ''
+): boolean {
+  const cleanTitle = (videoTitle || '').trim();
+  if (!cleanTitle) return false;
+  const targetContext = `${subjectTitle} ${topicTitle}`.trim();
+  if (!targetContext) return false;
+
+  for (const rule of CONFLICT_LANGUAGE_PATTERNS) {
+    if (!rule.targetRegex.test(targetContext)) continue;
+    for (const token of rule.conflictTokens) {
+      if (containsToken(cleanTitle, token) && !containsToken(targetContext, token)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Compute community score and decide whether a video should be demoted
  * in favor of the next backup candidate.
@@ -239,16 +344,53 @@ export function selectBestRankedVideo(
   const viable = orderedPool.filter((c) => !shouldDemoteVideo(votesByVideoId[c.videoId]));
   const poolToRank = viable.length > 0 ? viable : orderedPool;
 
-  // Sort by community score descending, preserving original curated order on ties
+  // Sort by community score descending, then confidence-weighted popularityScore, preserving curated order on ties
   const ranked = [...poolToRank].sort((a, b) => {
     const scoreDiff = computeVoteScore(votesByVideoId[b.videoId]) - computeVoteScore(votesByVideoId[a.videoId]);
     if (scoreDiff !== 0) return scoreDiff;
+    const popDiff = getEffectivePopularityScore(b) - getEffectivePopularityScore(a);
+    if (Math.abs(popDiff) > 0.0001) return popDiff;
     return orderedPool.indexOf(a) - orderedPool.indexOf(b);
   });
 
   const chosen = ranked[0] || null;
   const promotedFromBackup = Boolean(primary && chosen && chosen.videoId !== primary.videoId);
   return { video: chosen, promotedFromBackup };
+}
+
+/**
+ * Build up to 5 unique cached swap candidates for the "Swap Video (Top 5)" drawer.
+ * Excludes flagged video IDs and orders by community votes + confidence-weighted popularityScore.
+ */
+export function buildTopSwapCandidates(
+  topic: PlaylistTopicItem,
+  votesByVideoId: Record<string, Pick<VideoVoteAggregate, 'likes' | 'dislikes'>> = {},
+  excludedVideoIds: string[] = []
+): VideoCandidate[] {
+  const excludedSet = new Set(excludedVideoIds);
+  const seen = new Set<string>();
+  const unique: VideoCandidate[] = [];
+  const rawPool = [
+    topic.longFormVideo,
+    ...topic.backupVideos,
+    topic.under5MinVideo,
+    topic.shortVideo,
+  ];
+  for (const item of rawPool) {
+    if (!item || excludedSet.has(item.videoId) || seen.has(item.videoId)) continue;
+    seen.add(item.videoId);
+    unique.push(item);
+  }
+  return unique
+    .sort((a, b) => {
+      const aDemoted = shouldDemoteVideo(votesByVideoId[a.videoId]) ? 1 : 0;
+      const bDemoted = shouldDemoteVideo(votesByVideoId[b.videoId]) ? 1 : 0;
+      if (aDemoted !== bDemoted) return aDemoted - bDemoted;
+      const voteDiff = computeVoteScore(votesByVideoId[b.videoId]) - computeVoteScore(votesByVideoId[a.videoId]);
+      if (voteDiff !== 0) return voteDiff;
+      return getEffectivePopularityScore(b) - getEffectivePopularityScore(a);
+    })
+    .slice(0, 5);
 }
 
 export interface ResolvedTopicPlayback {
@@ -268,9 +410,41 @@ export function resolveTopicPlayback(
   mode: StudyMode,
   votesByVideoId: Record<string, Pick<VideoVoteAggregate, 'likes' | 'dislikes'>> = {},
   forceLongForm = false,
-  excludedVideoIds: string[] = []
+  excludedVideoIds: string[] = [],
+  preferredVideoId: string | null = null
 ): ResolvedTopicPlayback {
   const excludedSet = new Set(excludedVideoIds);
+
+  // Instant Swap Video override (0 API calls) when the student picks a specific cached candidate
+  if (preferredVideoId && !excludedSet.has(preferredVideoId)) {
+    const swapPool = [
+      topic.longFormVideo,
+      ...topic.backupVideos,
+      topic.under5MinVideo,
+      topic.shortVideo,
+    ];
+    const manualPick = swapPool.find((v) => v && v.videoId === preferredVideoId) || null;
+    if (manualPick) {
+      const manualTier: ExamTier | 'long-form' =
+        mode === 'exam' && !forceLongForm
+          ? manualPick.isVerifiedShort &&
+            manualPick.durationSeconds <= 180 &&
+            passesTier1ShortQualityFloor(manualPick)
+            ? 'short'
+            : manualPick.durationSeconds <= 300 && passesTier2QuickQualityFloor(manualPick)
+            ? 'under5'
+            : 'long-form'
+          : 'long-form';
+      return {
+        activeTier: manualTier,
+        video: manualPick,
+        fallbackToLongFormCard: false,
+        promotedFromBackup: true,
+        reason: 'Swapped from Top 5 cached videos',
+      };
+    }
+  }
+
   const validShort =
     topic.shortVideo && !excludedSet.has(topic.shortVideo.videoId) ? topic.shortVideo : null;
   const validUnder5 =
@@ -300,7 +474,7 @@ export function resolveTopicPlayback(
     };
   }
 
-  // One-Day Batting Exam Mode: 3-Tier Waterfall
+  // One-Day Batting Exam Mode: 3-Tier Waterfall with Hard Quality Floors
   // Derivation/math-heavy topics go directly to Tier 3 Recommendation + Cheat Card
   if (topic.isDerivationHeavy) {
     return {
@@ -312,12 +486,13 @@ export function resolveTopicPlayback(
     };
   }
 
-  // Tier 1: Verified Educational Short (45s–180s)
+  // Tier 1: Verified Educational Short (45s–180s) meeting hard quality floor (views >= 3000 & likes >= 50)
   if (
     validShort &&
     validShort.isVerifiedShort !== false &&
     validShort.durationSeconds >= 45 &&
     validShort.durationSeconds <= 180 &&
+    passesTier1ShortQualityFloor(validShort) &&
     !shouldDemoteVideo(votesByVideoId[validShort.videoId])
   ) {
     return {
@@ -329,11 +504,12 @@ export function resolveTopicPlayback(
     };
   }
 
-  // Tier 2: Standard YouTube video under 5 minutes (<= 300s)
+  // Tier 2: Standard YouTube video 1–5 minutes (<= 300s) meeting hard quality floor (views >= 5000)
   if (
     validUnder5 &&
-    validUnder5.durationSeconds > 0 &&
+    validUnder5.durationSeconds >= 60 &&
     validUnder5.durationSeconds <= 300 &&
+    passesTier2QuickQualityFloor(validUnder5) &&
     !shouldDemoteVideo(votesByVideoId[validUnder5.videoId])
   ) {
     return {
@@ -341,7 +517,7 @@ export function resolveTopicPlayback(
       video: validUnder5,
       fallbackToLongFormCard: false,
       promotedFromBackup: false,
-      reason: 'Quick explainer video under 5 minutes',
+      reason: 'Quick explainer video (1–5 minutes)',
     };
   }
 
@@ -351,7 +527,7 @@ export function resolveTopicPlayback(
     video: validLong,
     fallbackToLongFormCard: true,
     promotedFromBackup: false,
-    reason: 'No concise Short or under-5-minute lecture matched this concept accurately.',
+    reason: 'No high-quality Short or 1–5 minute lecture met the view/like threshold for this concept.',
   };
 }
 

@@ -6,9 +6,11 @@ import {
   buildMermaidMindMapFromDiagram,
   buildSortedLangCodesKey,
   buildSyllabusCacheKey,
+  buildTopSwapCandidates,
   buildTopicCacheKey,
   buildYoutubeEmbedUrl,
   calculateModeTimelineSeconds,
+  calculatePopularityScore,
   calculateProgressStats,
   extractChaptersFromDescription,
   formatDuration,
@@ -18,6 +20,7 @@ import {
   formatViewCount,
   getLanguageIsoCode,
   getTopicTimelineMeta,
+  hasConflictingSubjectKeyword,
   isIndianRegionalLanguage,
   normalizeFlowchartDiagram,
   normalizeLanguageCode,
@@ -26,6 +29,8 @@ import {
   parseIsoDuration,
   parseManualTopicsInput,
   parseTimestampToSeconds,
+  passesTier1ShortQualityFloor,
+  passesTier2QuickQualityFloor,
   resolveTopicPlayback,
   sanitizeMermaidText,
   sanitizeYoutubeVideoId,
@@ -399,4 +404,69 @@ test('4-layer language filter helpers enforce ISO codes, strict queries, metadat
   );
   assert.equal(exhausted.video, null);
 });
+
+test('quality floors, confidence-weighted popularity formula, conflict filter, and Top 5 swap work accurately', () => {
+  // Tier 1 Short quality floor: >= 3000 views AND >= 50 likes
+  assert.equal(passesTier1ShortQualityFloor({ ...makeVideo('s_low_views', 55, true), viewCount: 850, likeCount: 80 }), false);
+  assert.equal(passesTier1ShortQualityFloor({ ...makeVideo('s_low_likes', 55, true), viewCount: 4000, likeCount: 40 }), false);
+  assert.equal(passesTier1ShortQualityFloor({ ...makeVideo('s_good', 55, true), viewCount: 3000, likeCount: 50 }), true);
+
+  // Tier 2 Quick explainer floor: >= 5000 views
+  assert.equal(passesTier2QuickQualityFloor({ ...makeVideo('q_low', 180, false), viewCount: 4999 }), false);
+  assert.equal(passesTier2QuickQualityFloor({ ...makeVideo('q_good', 180, false), viewCount: 5000 }), true);
+
+  // Fallback chain in One-Day Batting: low-view Short -> Tier 2 (>= 5000 views) -> Tier 3 long-form card
+  const lowShortTopic: PlaylistTopicItem = {
+    ...baseTopic,
+    shortVideo: { ...makeVideo('sub1kShort', 55, true), viewCount: 420, likeCount: 12 },
+    under5MinVideo: { ...makeVideo('goodQuick2', 180, false), viewCount: 12000, likeCount: 300 },
+  };
+  const fellToTier2 = resolveTopicPlayback(lowShortTopic, 'exam');
+  assert.equal(fellToTier2.activeTier, 'under5');
+  assert.equal(fellToTier2.video?.videoId, 'goodQuick2');
+
+  const lowBothTopic: PlaylistTopicItem = {
+    ...lowShortTopic,
+    under5MinVideo: { ...makeVideo('weakQuick3', 180, false), viewCount: 1800, likeCount: 40 },
+  };
+  const fellToTier3 = resolveTopicPlayback(lowBothTopic, 'exam');
+  assert.equal(fellToTier3.activeTier, 'long-fallback');
+  assert.equal(fellToTier3.fallbackToLongFormCard, true);
+
+  // Confidence-weighted popularityScore formula matches exact specification
+  const expected = Number((Math.log10(100001) * 0.6 + ((3000 + 10) / (100000 + 500)) * 40).toFixed(4));
+  assert.equal(calculatePopularityScore(100000, 3000), expected);
+  // Higher established video beats mediocre barely-threshold video
+  assert.ok(calculatePopularityScore(100000, 3000) > calculatePopularityScore(3000, 50));
+
+  // Conflicting programming language / subject rejection
+  assert.equal(hasConflictingSubjectKeyword('Pointers Explained in C++ Full Tutorial', 'C Programming', 'Pointers'), true);
+  assert.equal(hasConflictingSubjectKeyword('Loops in Java for Beginners', 'C Programming', 'Loops'), true);
+  assert.equal(hasConflictingSubjectKeyword('Arrays in Python One Shot', 'C Programming', 'Arrays'), true);
+  assert.equal(hasConflictingSubjectKeyword('Pointers in C Programming Full Lecture', 'C Programming', 'Pointers'), false);
+  assert.equal(hasConflictingSubjectKeyword('C vs C++ Key Differences', 'C Programming', 'C vs C++'), false);
+  assert.equal(hasConflictingSubjectKeyword('Inheritance in JavaScript', 'Java Programming', 'Inheritance'), true);
+
+  // Top 5 swap drawer helper deduplicates, ranks by popularityScore, and caps at 5
+  const swapTopic: PlaylistTopicItem = {
+    ...baseTopic,
+    backupVideos: [
+      { ...makeVideo('cand1', 900), viewCount: 20000, likeCount: 400 },
+      { ...makeVideo('cand2', 900), viewCount: 250000, likeCount: 8000 },
+      { ...makeVideo('cand3', 900), viewCount: 80000, likeCount: 2100 },
+      { ...makeVideo('cand4', 900), viewCount: 50000, likeCount: 900 },
+      { ...makeVideo('cand5', 900), viewCount: 15000, likeCount: 200 },
+      { ...makeVideo('cand6', 900), viewCount: 9000, likeCount: 120 },
+    ],
+  };
+  const top5 = buildTopSwapCandidates(swapTopic);
+  assert.equal(top5.length, 5);
+  assert.equal(top5[0].videoId, 'cand2');
+
+  // Manual swap override plays chosen cached video immediately
+  const manual = resolveTopicPlayback(swapTopic, 'long-form', {}, false, [], 'cand3');
+  assert.equal(manual.video?.videoId, 'cand3');
+  assert.equal(manual.promotedFromBackup, true);
+});
+
 
